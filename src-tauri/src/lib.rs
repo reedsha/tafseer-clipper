@@ -10,10 +10,11 @@
 mod acceleration;
 mod job_object;
 mod secrets;
+mod session_bundle;
 mod session_store;
 
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -679,6 +680,172 @@ fn import_session_asset_file(
     Ok(format!("assets/{file_name}"))
 }
 
+/// The font files that travel with a session.
+///
+/// The renderer resolves the font families the session's styles use to the
+/// actual files in the app's font directory, so the file names here are exact
+/// rather than guessed from the family name.
+fn collect_font_files(font_paths: &[String]) -> Vec<session_bundle::BundleFile> {
+    let mut files = Vec::new();
+    for path in font_paths {
+        let source = PathBuf::from(path);
+        if !source.is_file() {
+            continue;
+        }
+        let Some(name) = source.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        files.push(session_bundle::BundleFile {
+            source: source.clone(),
+            name: name.to_string(),
+        });
+    }
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    files
+}
+
+/// Renderer → shell: write a session bundle (`.tafseer.zip`).
+///
+/// The bundle carries the session's own files and the imported fonts its
+/// styles reference, so the same subtitles render the same way on another
+/// machine.
+#[tauri::command]
+fn export_session_bundle(
+    app: tauri::AppHandle,
+    session_id: String,
+    target_path: String,
+    session_name: String,
+    font_paths: Vec<String>,
+) -> Result<(), String> {
+    let root = session_projects_root(&app)?;
+    let session_dir = root.join(&session_id);
+    if !session_dir.is_dir() {
+        return Err("That session is no longer on disk.".to_string());
+    }
+    let gate = session_dir.join("session.tafseer");
+    if !gate.is_file() {
+        return Err("That session has no saved state to export.".to_string());
+    }
+
+    let mut files = vec![session_bundle::BundleFile {
+        source: gate,
+        name: "session.tafseer".to_string(),
+    }];
+    for entry in ["transcript.json", "peaks.bin"] {
+        let path = session_dir.join(entry);
+        if path.is_file() {
+            files.push(session_bundle::BundleFile {
+                source: path,
+                name: entry.to_string(),
+            });
+        }
+    }
+    // The session's own media travels with it.
+    let assets = session_dir.join("assets");
+    if assets.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&assets) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    files.push(session_bundle::BundleFile {
+                        source: path.clone(),
+                        name: format!(
+                            "assets/{}",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    let fonts = collect_font_files(&font_paths);
+    let manifest = session_bundle::BundleManifest {
+        app: "Tafseer Clipper".to_string(),
+        schema_version: 2,
+        session_id: session_id.clone(),
+        name: session_name,
+        fonts: fonts.iter().map(|font| font.name.clone()).collect(),
+    };
+    session_bundle::write_bundle(&PathBuf::from(&target_path), &manifest, &files, &fonts)
+}
+
+/// What an imported bundle brought in.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportedBundle {
+    /// The session id inside the bundle.
+    session_id: String,
+    /// The session's display name.
+    name: String,
+    /// The font files that were installed.
+    fonts: Vec<String>,
+    /// The session files the bundle carried.
+    files: Vec<String>,
+}
+
+/// Renderer → shell: read a session bundle and install it as a new session.
+///
+/// The bundle's session id is replaced with a fresh one, so importing the
+/// same bundle twice does not overwrite the first import.
+#[tauri::command]
+fn import_session_bundle(
+    app: tauri::AppHandle,
+    source_path: String,
+) -> Result<ImportedBundle, String> {
+    let bundle = session_bundle::read_bundle(&PathBuf::from(&source_path))?;
+    let root = session_projects_root(&app)?;
+    let session_id = uuid_v4();
+    let session_dir = root.join(&session_id);
+    session_bundle::write_into_session(&bundle, &session_dir)?;
+
+    // The fonts are installed into the app's font directory, so the imported
+    // session renders with the same faces. Their paths are returned so the
+    // renderer can register them with the engine.
+    let fonts_dir = sidecar_paths(&app).fonts_dir;
+    let font_names = session_bundle::write_fonts(&bundle, &fonts_dir)?;
+    let fonts: Vec<String> = font_names
+        .iter()
+        .map(|name| fonts_dir.join(name).to_string_lossy().to_string())
+        .collect();
+
+    Ok(ImportedBundle {
+        session_id,
+        name: bundle.manifest.name,
+        fonts,
+        files: bundle.files.iter().map(|(name, _)| name.clone()).collect(),
+    })
+}
+
+/// A fresh session id (RFC 4122 version 4 shape).
+///
+/// The id only has to be unique, so it is built from the clock, the process id
+/// and an atomic counter. Two imports in the same millisecond still differ.
+fn uuid_v4() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let mut bytes = [0u8; 16];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = ((nanos >> (index * 8)) & 0xff) as u8;
+    }
+    bytes[8..16].copy_from_slice(&counter.to_be_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
 /// Renderer → shell: how many tasks are running. Drives the close dialog and
 /// the tray tooltip; cheap enough to call on every job transition.
 #[tauri::command]
@@ -747,6 +914,8 @@ pub fn run() {
             write_session_bytes_atomic,
             import_session_asset,
             import_session_asset_file,
+            export_session_bundle,
+            import_session_bundle,
             save_clipboard_asset,
             read_clipboard_file_paths,
             secrets::protect_secret,

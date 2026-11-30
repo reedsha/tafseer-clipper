@@ -1088,16 +1088,19 @@ export function Step3Subtitles() {
   /* Reset the transport when the editor moves to another clip. */
   useEffect(() => {
     lastTextEditRef.current = null;
-    setActiveCueId(null);
+    // The session remembers where the editor was in each clip, so returning to
+    // a clip puts the playhead back where it was left.
+    const saved = selectedClipId ? project?.view?.[selectedClipId] : undefined;
+    setActiveCueId(saved?.activeCueId ?? null);
     setSelectedInsertId(null);
     setInsertPopoverOpen(false);
-    setPlayhead(0);
+    setPlayhead(saved?.playhead ?? 0);
     setPlaying(false);
     setRate(1);
     setRibbonZoom(1);
     monitorRef.current?.pause();
     monitorRef.current?.setPlaybackRate(1);
-  }, [selectedClipId]);
+  }, [selectedClipId, project?.view]);
 
   /* Park the monitor on the first line (or the clip's first frame) once the
      cue list for this clip is known. Editing text does not re-seek: the key is
@@ -1110,6 +1113,20 @@ export function Step3Subtitles() {
     monitorRef.current?.seekTo(selectedClip.start + (cues[0]?.start ?? 0) + 0.05);
     setPlayhead(cues[0]?.start ?? 0);
   }, [selectedClip, cues]);
+
+  /* Remember where the editor was, so returning to the clip restores it. The
+     write is debounced: the playhead moves on every frame while playing, and
+     the session must not be written for each of them. */
+  const setClipView = useProjectStore((state) => state.setClipView);
+  const viewSaveRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (!selectedClipId) return;
+    window.clearTimeout(viewSaveRef.current);
+    viewSaveRef.current = window.setTimeout(() => {
+      setClipView(selectedClipId, { playhead, activeCueId });
+    }, 1_500);
+    return () => window.clearTimeout(viewSaveRef.current);
+  }, [playhead, activeCueId, selectedClipId, setClipView]);
 
   /* Keep the active clip chip in view in the queue. */
   useEffect(() => {
@@ -1781,7 +1798,18 @@ export function Step3Subtitles() {
       const latestCues = projectNow?.subtitles[selectedClipId] ?? [];
       const latestInserts = projectNow?.inserts?.[selectedClipId] ?? [];
       const target = latestInserts.find((item) => item.id === insertId);
-      if (!target) return;
+      if (!target || !projectNow) return;
+      // The replacement is owned by the session too, so it travels with the
+      // session and cannot be lost when the original file is moved.
+      let ownedPath: string | null = null;
+      try {
+        ownedPath = await ownSessionAsset(projectNow.id, pick);
+      } catch (error) {
+        toast.error("Could not store the media", {
+          description: `${pick.name}: ${error instanceof Error ? error.message : String(error)}`,
+        });
+        return;
+      }
       const end =
         pick.kind === "video" && meta.duration !== null
           ? Math.min(target.end, target.start + meta.duration)
@@ -1794,7 +1822,7 @@ export function Step3Subtitles() {
             ? {
                 ...item,
                 kind: pick.kind,
-                path: pick.path,
+                path: ownedPath ?? pick.path,
                 name: pick.name,
                 sourceStart: 0,
                 sourceDuration: meta.duration,

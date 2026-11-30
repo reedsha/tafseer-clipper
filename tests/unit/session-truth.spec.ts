@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 import { serializeProject } from "../../src/lib/projectFile";
-import { parseProjectPayload } from "../../src/lib/projectFile";
+import { gateWithoutCompanions, parseProjectPayload } from "../../src/lib/projectFile";
 import { applyTaskResult } from "../../src/lib/taskResults";
 import { isSessionAssetPath } from "../../src/lib/sessionAssets";
 import type { ProjectClip, ProjectData, RenderRecord } from "../../src/lib/projectTypes";
@@ -182,5 +182,57 @@ test.describe("session asset paths", () => {
     expect(isSessionAssetPath("blob:http://localhost/abc")).toBe(false);
     expect(isSessionAssetPath("")).toBe(false);
     expect(isSessionAssetPath(null)).toBe(false);
+  });
+});
+
+test.describe("clip view state", () => {
+  test("the view round-trips so a clip reopens where it was left", () => {
+    const project = makeProject({
+      view: { "clip-1": { playhead: 12.5, activeCueId: "cue-2" } },
+    });
+    const reloaded = parseProjectPayload(JSON.parse(serializeProject(project)));
+    expect(reloaded.view?.["clip-1"]).toEqual({ playhead: 12.5, activeCueId: "cue-2" });
+  });
+
+  test("a negative playhead is clamped to the start", () => {
+    const project = makeProject({ view: { "clip-1": { playhead: -5 } } });
+    const reloaded = parseProjectPayload(JSON.parse(serializeProject(project)));
+    expect(reloaded.view?.["clip-1"]?.playhead).toBe(0);
+  });
+
+  test("an empty view is not written at all", () => {
+    const project = makeProject({ view: {} });
+    const payload = JSON.parse(serializeProject(project));
+    expect(payload.project.view).toBeUndefined();
+  });
+});
+
+test.describe("a gate opened on its own", () => {
+  test("a gate that names a transcript is recognized as missing it", () => {
+    const gate = JSON.stringify({
+      format: "tafseer-project",
+      schemaVersion: 2,
+      app: "Tafseer Clipper",
+      savedAt: "2026-11-30T00:00:00.000Z",
+      companions: { transcriptId: "t1", peakCount: 4 },
+      project: makeProject(),
+    });
+    expect(gateWithoutCompanions(gate)).toBe(true);
+  });
+
+  test("a full file with its transcript inline is not", () => {
+    const legacy = JSON.stringify({
+      format: "tafseer-project",
+      schemaVersion: 1,
+      app: "Tafseer Clipper",
+      savedAt: "2026-11-30T00:00:00.000Z",
+      project: makeProject({ transcript: { language: "th", segments: [] } }),
+    });
+    expect(gateWithoutCompanions(legacy)).toBe(false);
+  });
+
+  test("broken input is not", () => {
+    expect(gateWithoutCompanions("{ not json")).toBe(false);
+    expect(gateWithoutCompanions("[]")).toBe(false);
   });
 });

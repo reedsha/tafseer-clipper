@@ -118,8 +118,9 @@ export function SessionsSidebar() {
     try {
       const opened = await openProjectFile();
       if (!opened) return;
-      useProjectStore.getState().openProject(opened);
-      toast.success("Session opened", { description: opened.name });
+      useProjectStore.getState().openProject(opened.project);
+      useProjectStore.setState({ transcriptStatus: opened.transcriptStatus });
+      toast.success("Session opened", { description: opened.project.name });
     } catch (error) {
       toast.error("Could not open session", {
         description: error instanceof Error ? error.message : String(error),

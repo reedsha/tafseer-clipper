@@ -847,6 +847,21 @@ export function importFonts(
   );
 }
 
+/**
+ * Register font files that are already on disk.
+ *
+ * Used when a session bundle brings its fonts with it: the files are already
+ * in the app's font folder, but the engine still has to read their family
+ * names out of the font itself.
+ */
+export function registerFontsOnDisk(fontPaths: string[]): Promise<FontImportResponse> {
+  return request<FontImportResponse>(
+    "/fonts/import",
+    { method: "POST", body: JSON.stringify({ font_paths: fontPaths }) },
+    { timeoutMs: 60_000 },
+  );
+}
+
 /* -------------------------------------------------------------------------- */
 /* 6. POST /render-batch (SSE)                                                 */
 /* -------------------------------------------------------------------------- */

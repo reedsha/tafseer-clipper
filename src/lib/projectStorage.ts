@@ -22,7 +22,7 @@ import {
   type MigrationReport,
   type StorageMarker,
 } from "./sessionMigration";
-import { SessionDisk, migrationPortFor, type SessionFs } from "./sessionDisk";
+import { SessionDisk, migrationPortFor, type SessionFs, type TranscriptStatus } from "./sessionDisk";
 import {
   LAYOUT_VERSION,
   PROJECTS_DIR_NAME,
@@ -159,9 +159,21 @@ class ProjectStorage {
 
   /** Read a session from disk, after any queued snapshot of it has landed. */
   async load(projectId: string): Promise<ProjectData | null> {
+    return (await this.loadWithStatus(projectId))?.project ?? null;
+  }
+
+  /**
+   * Read a session and report what was found beside it. A session whose
+   * transcript or waveform is gone still opens: the editor sees the session
+   * without that part and can put it back.
+   */
+  async loadWithStatus(
+    projectId: string,
+  ): Promise<{ project: ProjectData; transcriptStatus: TranscriptStatus } | null> {
     await this.queue.flush(LOAD_FLUSH_TIMEOUT_MS);
     const loaded = await (await this.disk()).readSession(projectId);
-    return loaded ? loaded.project : null;
+    if (!loaded) return null;
+    return { project: loaded.project, transcriptStatus: loaded.transcriptStatus };
   }
 
   /** Move a session folder to trash. The queued snapshot is dropped first. */

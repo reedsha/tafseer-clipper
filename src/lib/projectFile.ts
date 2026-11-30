@@ -11,6 +11,7 @@ import {
   type InsertFit,
   type InsertRect,
   type MediaInsert,
+  type ClipView,
   type ProjectClip,
   type ProjectData,
   type ProjectProvenance,
@@ -22,6 +23,7 @@ import {
   type WizardStep,
 } from "./projectTypes";
 import { DEFAULT_INSERT_RECT, MIN_INSERT_RECT_DIM } from "./insertTiming";
+import { normalizeOutputDir } from "./filenameTemplate";
 import { MIN_RENDERABLE_CLIP_SECONDS } from "./clipMath";
 import { defaultProjectConfig, normalizeProjectConfig } from "./projectConfig";
 
@@ -62,6 +64,7 @@ export function serializeProject(project: ProjectData, pretty = true): string {
     ...(project.provenance && Object.keys(project.provenance).length > 0
       ? {}
       : { provenance: undefined }),
+    ...(project.view && Object.keys(project.view).length > 0 ? {} : { view: undefined }),
   };
   const file: TafseerFile = {
     format: PROJECT_FORMAT,
@@ -254,6 +257,24 @@ function normalizeProvenance(value: unknown): ProjectProvenance | null {
   return Object.keys(result).length > 0 ? result : null;
 }
 
+/** Read the "where the editor was" block. */
+function normalizeClipViews(value: unknown): Record<string, ClipView> | null {
+  if (!isRecord(value)) return null;
+  const views: Record<string, ClipView> = {};
+  for (const [clipId, raw] of Object.entries(value)) {
+    if (!isRecord(raw)) continue;
+    views[clipId] = {
+      ...(typeof raw.playhead === "number" && Number.isFinite(raw.playhead)
+        ? { playhead: Math.max(0, raw.playhead) }
+        : {}),
+      ...(raw.activeCueId !== undefined
+        ? { activeCueId: strOrNull(raw.activeCueId) }
+        : {}),
+    };
+  }
+  return Object.keys(views).length > 0 ? views : null;
+}
+
 /** Read the render history block. */
 function normalizeRenders(value: unknown): Record<string, RenderRecord> | null {
   if (!isRecord(value)) return null;
@@ -357,6 +378,7 @@ function normalizeProject(raw: unknown): ProjectData {
 
   const provenance = normalizeProvenance(project.provenance);
   const renders = normalizeRenders(project.renders);
+  const view = normalizeClipViews(project.view);
 
   return {
     schemaVersion: 1,
@@ -410,7 +432,7 @@ function normalizeProject(raw: unknown): ProjectData {
         exportRaw.filenameTemplate,
         DEFAULT_EXPORT_SETTINGS.filenameTemplate,
       ),
-      outputDir: strOrNull(exportRaw.outputDir),
+      outputDir: normalizeOutputDir(strOrNull(exportRaw.outputDir)),
     },
     createdAt: num(project.createdAt, Date.now()),
     updatedAt: num(project.updatedAt, Date.now()),
@@ -423,6 +445,7 @@ function normalizeProject(raw: unknown): ProjectData {
     ...(config ? { config } : {}),
     ...(provenance ? { provenance } : {}),
     ...(renders && Object.keys(renders).length > 0 ? { renders } : {}),
+    ...(view && Object.keys(view).length > 0 ? { view } : {}),
   };
 }
 
@@ -434,6 +457,27 @@ export function parseProjectFile(text: string): ProjectData {
     throw new Error("This file is not valid JSON.");
   }
   return parseProjectPayload(payload);
+}
+
+/**
+ * Whether an opened file was a session gate whose companions are missing.
+ *
+ * A gate is the session's mutable state; its transcript lives in a separate
+ * file beside it. A gate opened on its own therefore has no transcript, and
+ * the editor has to say so instead of showing an empty session as if the
+ * lecture had never been transcribed.
+ */
+export function gateWithoutCompanions(text: string): boolean {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (!isRecord(payload)) return false;
+  if (!isRecord(payload.companions)) return false;
+  const transcriptId = payload.companions.transcriptId;
+  return typeof transcriptId === "string" && transcriptId.length > 0;
 }
 
 /** Validate and normalize an already-parsed envelope (full file or desktop gate). */
@@ -629,8 +673,18 @@ function pickFileWithInput(): Promise<File | null> {
   });
 }
 
+/** A session opened from a file, with what came with it. */
+export interface OpenedProject {
+  project: ProjectData;
+  /**
+   * `"missing"` when the file was a session gate whose transcript was not
+   * beside it, so the editor can say the transcript is gone.
+   */
+  transcriptStatus: "none" | "attached" | "missing" | "mismatch";
+}
+
 /** Open a `.tafseer` file from disk. Returns `null` when the picker is dismissed. */
-export async function openProjectFile(): Promise<ProjectData | null> {
+export async function openProjectFile(): Promise<OpenedProject | null> {
   if (isDesktopRuntime()) {
     const { open } = await import("@tauri-apps/plugin-dialog");
     const { readTextFile } = await import("@tauri-apps/plugin-fs");
@@ -643,7 +697,11 @@ export async function openProjectFile(): Promise<ProjectData | null> {
     }
     const path = Array.isArray(selected) ? selected[0] : selected;
     if (!path) return null;
-    return parseProjectFile(await readTextFile(path));
+    const text = await readTextFile(path);
+    return {
+      project: parseProjectFile(text),
+      transcriptStatus: gateWithoutCompanions(text) ? "missing" : "none",
+    };
   }
 
   const picker = (window as WindowWithFileSystemAccess).showOpenFilePicker;
@@ -656,7 +714,11 @@ export async function openProjectFile(): Promise<ProjectData | null> {
       });
       if (!handle) return null;
       const file = await handle.getFile();
-      return parseProjectFile(await file.text());
+      const text = await file.text();
+      return {
+        project: parseProjectFile(text),
+        transcriptStatus: gateWithoutCompanions(text) ? "missing" : "none",
+      };
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return null;
       throw error;
@@ -665,7 +727,11 @@ export async function openProjectFile(): Promise<ProjectData | null> {
 
   const file = await pickFileWithInput();
   if (!file) return null;
-  return parseProjectFile(await file.text());
+  const text = await file.text();
+  return {
+    project: parseProjectFile(text),
+    transcriptStatus: gateWithoutCompanions(text) ? "missing" : "none",
+  };
 }
 
 /* -------------------------------------------------------------------------- */

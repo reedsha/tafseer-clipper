@@ -41,6 +41,8 @@ import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   TEMPLATE_TOKEN_HINTS,
+  normalizeOutputDir,
+  unknownTemplateTokens,
   defaultOutputDirectory,
   fileStem,
   resolveClipFileName,
@@ -149,6 +151,9 @@ export function Step4Export() {
   const outputDir = exportSettings?.outputDir ?? null;
 
   /* ------------------------------ styles ------------------------------ */
+  // The preview uses the same fields the renderer burns in, including the
+  // outline colour and the box opacity, so what the editor sees is what the
+  // exported video shows.
   const styles = useMemo(
     () =>
       resolveAssStyles(
@@ -158,6 +163,8 @@ export function Step4Export() {
           size: arabicSettings.fontSize,
           primaryColor: arabicSettings.color,
           outline: arabicSettings.outlineWidth,
+          outlineColor: arabicSettings.outlineColor,
+          boxOpacity: arabicSettings.boxOpacity,
           bold: arabicSettings.bold,
           lineHeightPad: arabicSettings.lineHeightPad,
           verticalOffset: arabicSettings.verticalOffset,
@@ -167,6 +174,8 @@ export function Step4Export() {
           size: thaiSettings.fontSize,
           primaryColor: thaiSettings.color,
           outline: thaiSettings.outlineWidth,
+          outlineColor: thaiSettings.outlineColor,
+          boxOpacity: thaiSettings.boxOpacity,
           bold: thaiSettings.bold,
           lineHeightPad: 1.2,
           verticalOffset: thaiSettings.verticalOffset,
@@ -179,7 +188,15 @@ export function Step4Export() {
 
   /* --------------------------- file names ----------------------------- */
   const sourcePath = project?.sourcePath ?? null;
-  const lectureName = sourcePath ? fileStem(sourcePath) : (project?.name ?? "lecture");
+  // The renderer resolves `{LectureName}` from the source path, and from the
+  // transcript's own source when the session has no path of its own. The
+  // session's file name is that same file, so the preview matches the names
+  // the export actually writes.
+  const lectureName = sourcePath
+    ? fileStem(sourcePath)
+    : project?.sourceFileName
+      ? fileStem(project.sourceFileName)
+      : (project?.name ?? "lecture");
 
   const plannedNames = useMemo(() => {
     const used = new Set<string>();
@@ -198,8 +215,20 @@ export function Step4Export() {
   }, [approvedClips, template, lectureName, resolution]);
 
   const resolvedOutputDir = outputDir?.trim() || defaultOutputDirectory(sourcePath);
+  /** Placeholders the renderer does not know, written into the name as typed. */
+  const templateTokens = useMemo(() => unknownTemplateTokens(template), [template]);
   /** Sidecar-truth folder from the SSE `start`/`done` frames, when known. */
   const sidecarOutputDir = job.outputDir?.trim() ? job.outputDir : null;
+
+  // The sidecar knows where the files really went. Recording that folder in
+  // the session means the next export goes to the same place, instead of
+  // silently falling back to the default next to the lecture.
+  useEffect(() => {
+    if (!sidecarOutputDir) return;
+    const normalized = normalizeOutputDir(sidecarOutputDir);
+    if (!normalized || normalized === outputDir) return;
+    updateExportSettings({ outputDir: normalized });
+  }, [sidecarOutputDir, outputDir, updateExportSettings]);
 
   const copyOutputPath = async () => {
     const path = sidecarOutputDir ?? resolvedOutputDir;
@@ -623,6 +652,19 @@ export function Step4Export() {
                   </Button>
                 ))}
               </div>
+              {templateTokens.length > 0 ? (
+                <p className="text-[11px] leading-relaxed text-status-warning">
+                  Unknown placeholder
+                  {templateTokens.length === 1 ? "" : "s"}{" "}
+                  <span className="font-mono">{templateTokens.join(", ")}</span> —{" "}
+                  {templateTokens.length === 1 ? "it is" : "they are"} written into the file name
+                  as typed. Supported:{" "}
+                  <span className="font-mono">
+                    {TEMPLATE_TOKEN_HINTS.map((hint) => hint.token).join(" ")}
+                  </span>
+                  .
+                </p>
+              ) : null}
 
               <div className="mt-2 space-y-1 rounded-md border border-border bg-background/40 px-2.5 py-2">
                 <p className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground">

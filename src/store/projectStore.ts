@@ -7,6 +7,7 @@ import {
   SUBTITLE_ONLY_FILENAME_TEMPLATE,
   isSubtitleOnlyProject,
   type MediaInsert,
+  type ClipView,
   type ProjectClip,
   type ProjectConfig,
   type ProjectData,
@@ -34,6 +35,7 @@ import {
 } from "@/lib/projectFile";
 import { projectStorage } from "@/lib/projectStorage";
 import { seedProjectConfig } from "@/lib/projectConfig";
+import { normalizeOutputDir } from "@/lib/filenameTemplate";
 import { probeMediaSrc, toMediaSrc } from "@/lib/media";
 import {
   applyPendingResults,
@@ -68,6 +70,13 @@ export interface ProjectState {
    * drives the re-link banner; it never blocks trimming or the waveform.
    */
   sourceStatus: "ok" | "missing" | "checking" | "unknown";
+  /**
+   * Whether the open session's transcript could be found beside it.
+   * `"missing"` means the session opened without its transcript, so the
+   * waveform and the clip-finding input are gone; the banner offers to
+   * transcribe it again.
+   */
+  transcriptStatus: "none" | "attached" | "missing" | "mismatch";
 
   createProject: (input?: CreateProjectInput) => ProjectData;
   openProject: (project: ProjectData) => void;
@@ -135,6 +144,17 @@ export interface ProjectState {
   flushPendingSaves: (timeoutMs: number) => Promise<boolean>;
   /** Replace the list with the startup index, keeping the open session's entry. */
   mergeBootRecents: (list: RecentProject[]) => void;
+  /**
+   * Add a session that appeared on disk outside the normal flow (an imported
+   * bundle) to the list, so it shows up in the sidebar right away.
+   */
+  registerSession: (projectId: string, name: string) => void;
+  /**
+   * Remember where the editor was in a clip. This is a convenience, not an
+   * edit: it never marks the session as changed, so moving the playhead does
+   * not trigger an auto-save.
+   */
+  setClipView: (clipId: string, view: ClipView) => void;
   resumeRecent: (projectId: string) => Promise<boolean>;
   removeRecent: (projectId: string) => void;
   /** Inline-rename a session (the open one or a listed recent). */
@@ -396,6 +416,7 @@ export const useProjectStore = create<ProjectState>()(
       lastAutosaveError: null,
       lastProjectId: null,
       sourceStatus: "unknown",
+      transcriptStatus: "none",
 
       createProject: (input = {}) => {
         // Save the outgoing project before replacing it: the debounced timer
@@ -894,10 +915,16 @@ export const useProjectStore = create<ProjectState>()(
         // Per-session edits never rewrite the global defaults (that reverse leak
         // made a change in one session show up in the next). Globals change only
         // in Settings.
+        const normalized =
+          patch.outputDir !== undefined
+            ? { ...patch, outputDir: normalizeOutputDir(patch.outputDir) }
+            : patch;
         set((state) => {
           if (!state.project) return {};
           return {
-            project: touch(state.project, { export: { ...state.project.export, ...patch } }),
+            project: touch(state.project, {
+              export: { ...state.project.export, ...normalized },
+            }),
             dirty: true,
           };
         });
@@ -971,10 +998,13 @@ export const useProjectStore = create<ProjectState>()(
           if (isDesktopRuntime()) {
             // The session folder is the source of truth, read after any queued
             // save of this session has landed.
-            const disk = await projectStorage.load(projectId);
+            const disk = await projectStorage.loadWithStatus(projectId);
             if (disk) {
-              get().openProject(disk);
-              set({ autosavedAt: disk.updatedAt });
+              get().openProject(disk.project);
+              set({
+                autosavedAt: disk.project.updatedAt,
+                transcriptStatus: disk.transcriptStatus,
+              });
               return true;
             }
             // Fallback for a journal entry that migration could not copy (and
@@ -983,13 +1013,13 @@ export const useProjectStore = create<ProjectState>()(
             const legacy = readAutosave(projectId);
             if (!legacy) return false;
             get().openProject(legacy);
-            set({ autosavedAt: legacy.updatedAt });
+            set({ autosavedAt: legacy.updatedAt, transcriptStatus: "none" });
             return true;
           }
           const local = readAutosave(projectId);
           if (!local) return false;
           get().openProject(local);
-          set({ autosavedAt: local.updatedAt });
+          set({ autosavedAt: local.updatedAt, transcriptStatus: "none" });
           return true;
         } catch {
           return false;
@@ -1025,6 +1055,43 @@ export const useProjectStore = create<ProjectState>()(
       flushPendingSaves: async (timeoutMs) => {
         get().autosave();
         return projectStorage.flush(timeoutMs);
+      },
+
+      setClipView: (clipId, view) =>
+        set((state) => {
+          const project = state.project;
+          if (!project) return {};
+          const current = project.view?.[clipId] ?? {};
+          const next = { ...current, ...view };
+          // An unchanged view is not written at all.
+          if (
+            current.playhead === next.playhead &&
+            current.activeCueId === next.activeCueId
+          ) {
+            return {};
+          }
+          return {
+            project: {
+              ...project,
+              view: { ...(project.view ?? {}), [clipId]: next },
+            },
+          };
+        }),
+
+      registerSession: (projectId, name) => {
+        const entry: RecentProject = {
+          id: projectId,
+          name,
+          sourceFileName: null,
+          step: 1,
+          duration: null,
+          clipCount: 0,
+          updatedAt: Date.now(),
+          lastActivityAt: Date.now(),
+        };
+        set((state) => ({
+          recentProjects: upsertRecent(state.recentProjects, entry),
+        }));
       },
 
       mergeBootRecents: (list) =>

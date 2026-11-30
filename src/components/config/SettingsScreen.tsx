@@ -711,6 +711,11 @@ function StorageSection() {
           label={L("Session folder")}
           hint={L("Managed by the app. Deleting a lecture keeps it recoverable for 30 days.")}
         >
+          <p className="text-[11px] leading-relaxed text-muted-foreground">
+            {L(
+              "Every lecture is kept in this folder, so it survives a restart and an update. Copy it to back up your work, or use Ctrl + K to export a single session as a bundle you can move to another computer.",
+            )}
+          </p>
           <div className="flex gap-2">
             <Input
               value={sessionFolder ?? L("App data folder")}

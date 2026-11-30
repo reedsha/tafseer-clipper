@@ -62,6 +62,29 @@ export function sanitizeFileNameTemplate(template: string): string {
 }
 
 /**
+ * Normalize an output folder path.
+ *
+ * The folder is typed by hand or picked from a dialog, so it can arrive with
+ * stray whitespace, a trailing separator or a mix of slashes. Normalizing on
+ * the way in and out means the stored value matches what the renderer uses,
+ * and the editor does not see two different folders for the same setting.
+ *
+ * Returns `null` for an empty folder, which means "next to the lecture".
+ */
+export function normalizeOutputDir(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  // Trailing separators are dropped so `C:\out\` and `C:\out` are the same
+  // folder. A drive root (`C:\`) keeps its separator: `C:` is a different
+  // path, not the root.
+  const withoutTrailing = trimmed.replace(/[\\/]+$/, "");
+  if (!withoutTrailing) return trimmed;
+  if (/^[A-Za-z]:$/.test(withoutTrailing)) return `${withoutTrailing}\\`;
+  return withoutTrailing;
+}
+
+/**
  * Placeholders the sidecar will not resolve, e.g. a typo like `{LecureName}`.
  * The sidecar leaves unknown tokens in the file name verbatim, so the Settings
  * preview warns instead of letting the mistake reach every export.

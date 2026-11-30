@@ -197,6 +197,20 @@ export interface ProjectStyle {
   lineHeightPad?: number;
 }
 
+/**
+ * Where the editor was in one clip.
+ *
+ * Purely a convenience: it restores the playhead and the selected line when
+ * the session is reopened. It is written on the next real save, so moving the
+ * playhead never marks the session as edited.
+ */
+export interface ClipView {
+  /** Playhead position in the clip, in seconds. */
+  playhead?: number;
+  /** The subtitle line that was selected. */
+  activeCueId?: string | null;
+}
+
 /** What happened to one clip in the last render attempt. */
 export interface RenderRecord {
   status: "done" | "error";
@@ -291,6 +305,8 @@ export interface ProjectData {
    * export screen can show what was produced and where.
    */
   renders?: Record<string, RenderRecord>;
+  /** Where the editor was in each clip, keyed by clip id. */
+  view?: Record<string, ClipView>;
 }
 
 export interface RecentProject {
