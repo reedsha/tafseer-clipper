@@ -226,6 +226,7 @@ function normalizeClips(value: unknown): ProjectClip[] {
         : raw.speechStart === undefined && raw.speechEnd === undefined
           ? { legacyBounds: true }
           : {}),
+      ...(raw.skipSubtitles === true ? { skipSubtitles: true } : {}),
     });
   });
   return clips;

@@ -1285,6 +1285,56 @@ def run_http_checks(
             ins_detail,
         )
 
+        # ---- 3f. mixed batch (subtitled + skipped subtitles) with export_srt #
+        mixed_dir = renders / "mixed"
+        mixed_batch = {
+            "project_name": "phase1-mixed",
+            "source_path": str(source),
+            "resolution": "1080x1920",
+            "framing": "blur-fill",
+            "use_nvenc": False,
+            "export_srt": True,
+            "output_dir": str(mixed_dir),
+            "clips": [
+                {
+                    "start": 0.0,
+                    "end": 2.0,
+                    "title": "with subtitles",
+                    "subtitles": [{"start": 0.2, "end": 1.8, "thai": THAI_TEXT}],
+                },
+                {
+                    "start": 0.0,
+                    "end": 2.0,
+                    "title": "no subtitles",
+                    "subtitles": [],
+                },
+            ],
+        }
+        mixed_events = stream_sse(client, "/render-batch", mixed_batch)
+        mixed_start = next((e for e in mixed_events if e["_event"] == "start"), {})
+        mixed_done = next((e for e in mixed_events if e["_event"] == "done"), {})
+        mixed_clips = mixed_start.get("clips") or []
+        mixed_mp4s = sorted(mixed_dir.glob("*.mp4"))
+        mixed_srts = sorted(mixed_dir.glob("*.srt"))
+        mixed_ok = (
+            mixed_done.get("status") == "completed"
+            and mixed_done.get("failed_clips") == 0
+            and len(mixed_clips) == 2
+            and bool(mixed_clips[0].get("ass_path"))
+            and bool(mixed_clips[0].get("srt_path"))
+            and mixed_clips[1].get("ass_path") is None
+            and mixed_clips[1].get("srt_path") is None
+            and len(mixed_mp4s) == 2
+            and len(mixed_srts) == 1
+        )
+        check(
+            "POST /render-batch: mixed batch skips .ass/.srt only for unsubtitled clip",
+            mixed_ok,
+            f"mp4={len(mixed_mp4s)} srt={len(mixed_srts)} "
+            f"ass1={bool(mixed_clips[0].get('ass_path')) if len(mixed_clips) > 0 else None} "
+            f"ass2={mixed_clips[1].get('ass_path') if len(mixed_clips) > 1 else 'missing'}",
+        )
+
         # ---- 4. /verify-arabic --------------------------------------------- #
         verify = client.post(
             "/verify-arabic",
@@ -1759,6 +1809,33 @@ def run_unit_checks(source: Path, fonts_dir: Path) -> None:
         and "-loop" in ins_args
         and "1.250" in ins_args,
         ins_graph[-90:],
+    )
+    no_sub_blur = renderer.build_filtergraph(
+        resolution="1080x1920",
+        framing="blur-fill",
+        ass_path=None,
+    )
+    no_sub_crop = renderer.build_filtergraph(
+        resolution="1080x1920",
+        framing="center-crop",
+        ass_path=None,
+    )
+    no_sub_ins = renderer.build_filtergraph(
+        resolution="1080x1920",
+        framing="blur-fill",
+        ass_path=None,
+        inserts=ins_specs,
+    )
+    check(
+        "renderer.build_filtergraph: ass_path=None omits ass burn-in cleanly",
+        "ass=" not in no_sub_blur
+        and "setsar=1[outv]" in no_sub_blur
+        and "ass=" not in no_sub_crop
+        and "crop=1080:1920,setsar=1[outv]" in no_sub_crop
+        and "ass=" not in no_sub_ins
+        and "[base0]" in no_sub_ins
+        and "[outv]" in no_sub_ins,
+        no_sub_ins[-70:],
     )
     atomic_target = work / "atomic_preserved.mp4"
     atomic_target.write_bytes(b"EXISTING_VALID_MP4")

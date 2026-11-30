@@ -272,29 +272,35 @@ export const useRenderStore = create<RenderState>()((set) => ({
     /** Cues seeded for clips the editor never opened in Step 3. */
     const seededTracks: Record<string, SubtitleCue[]> = {};
     const renderClips = await Promise.all(approvedClips.map(async (clip) => {
-      // Seed clips that were never opened in Step 3 so exported videos never
-      // lose subtitles just because the editor skipped inspecting a clip.
-      const hasTrack = Object.prototype.hasOwnProperty.call(current.subtitles, clip.id);
-      const rawCues = hasTrack
-        ? (current.subtitles[clip.id] ?? [])
-        : transcriptSegments.length > 0
-          ? buildCuesFromTranscript(transcriptSegments, {
-              clipStart: clip.start,
-              clipEnd: clip.end,
-              maxCharsPerLine,
-              maxLines: config.subtitleMaxLines,
-              arabicMaxCharsPerLine,
-            })
-          : [];
-      const { cues, skipped } = toRenderCues(
-        rawCues,
-        maxCharsPerLine,
-        arabicMaxCharsPerLine,
-      );
-      skippedCues += skipped;
-      // The seeded cues are stored unwrapped: the wrapping is a render-time
-      // concern, so the session keeps the same cues the editor would see.
-      if (!hasTrack && rawCues.length > 0) seededTracks[clip.id] = rawCues;
+      // Skipped clips intentionally render with zero burned-in subtitles and
+      // never auto-seed from the transcript, while keeping saved cues on disk.
+      let cues: RenderCue[] = [];
+      if (!clip.skipSubtitles) {
+        // Seed clips that were never opened in Step 3 so exported videos never
+        // lose subtitles just because the editor skipped inspecting a clip.
+        const hasTrack = Object.prototype.hasOwnProperty.call(current.subtitles, clip.id);
+        const rawCues = hasTrack
+          ? (current.subtitles[clip.id] ?? [])
+          : transcriptSegments.length > 0
+            ? buildCuesFromTranscript(transcriptSegments, {
+                clipStart: clip.start,
+                clipEnd: clip.end,
+                maxCharsPerLine,
+                maxLines: config.subtitleMaxLines,
+                arabicMaxCharsPerLine,
+              })
+            : [];
+        const converted = toRenderCues(
+          rawCues,
+          maxCharsPerLine,
+          arabicMaxCharsPerLine,
+        );
+        cues = converted.cues;
+        skippedCues += converted.skipped;
+        // The seeded cues are stored unwrapped: the wrapping is a render-time
+        // concern, so the session keeps the same cues the editor would see.
+        if (!hasTrack && rawCues.length > 0) seededTracks[clip.id] = rawCues;
+      }
       const rawInserts = current.inserts?.[clip.id] ?? [];
       const renderInserts = await toRenderInserts(rawInserts, clip.end - clip.start, current.id);
       return {
@@ -516,6 +522,8 @@ export const useRenderStore = create<RenderState>()((set) => ({
       }
     };
 
+    const anySubtitled = approvedClips.some((clip) => !clip.skipSubtitles);
+
     void (async () => {
       try {
         const stream = await streamRenderBatch(
@@ -530,7 +538,7 @@ export const useRenderStore = create<RenderState>()((set) => ({
                 ? current.export.framing
                 : "center-crop",
             use_nvenc: current.export.useNvenc,
-            export_srt: current.export.exportSrt,
+            export_srt: anySubtitled ? current.export.exportSrt : false,
             output_dir: current.export.outputDir?.trim() ? current.export.outputDir : null,
             filename_template: current.export.filenameTemplate,
             subtitle_timebase: "clip",

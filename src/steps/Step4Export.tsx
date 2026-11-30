@@ -4,6 +4,7 @@ import NumberFlow from "@number-flow/react";
 import { toast } from "sonner";
 import {
   AlertTriangle,
+  CaptionsOff,
   CheckCircle2,
   ChevronDown,
   Cpu,
@@ -271,10 +272,20 @@ export function Step4Export() {
     [approvedClips],
   );
 
+  const skippedSubtitleCount = useMemo(
+    () => approvedClips.filter((clip) => clip.skipSubtitles === true).length,
+    [approvedClips],
+  );
+  const allSubtitlesSkipped =
+    approvedClips.length > 0 && skippedSubtitleCount === approvedClips.length;
+  const subtitledClipCount = approvedClips.length - skippedSubtitleCount;
+
   const clipsWithoutSubtitles = useMemo(
     () =>
       approvedClips.filter(
-        (clip) => (project?.subtitles[clip.id] ?? []).filter((cue) => cue.arabic || cue.thai).length === 0,
+        (clip) =>
+          !clip.skipSubtitles &&
+          (project?.subtitles[clip.id] ?? []).filter((cue) => cue.arabic || cue.thai).length === 0,
       ).length,
     [approvedClips, project?.subtitles],
   );
@@ -470,9 +481,12 @@ export function Step4Export() {
                 const name = outputPath
                   ? outputPath.split(/[\\/]/).pop() ?? outputPath
                   : (plannedNames[index] ?? "");
-                const cues = (project.subtitles[clip.id] ?? []).filter(
-                  (cue) => cue.arabic || cue.thai,
-                ).length;
+                const clipSkipped = clip.skipSubtitles === true;
+                const cues = clipSkipped
+                  ? 0
+                  : (project.subtitles[clip.id] ?? []).filter(
+                      (cue) => cue.arabic || cue.thai,
+                    ).length;
                 const insertCount = (project.inserts?.[clip.id] ?? []).length;
                 return (
                   <li
@@ -501,10 +515,17 @@ export function Step4Export() {
                           <span>
                             <TimeFlow value={clip.start} /> → <TimeFlow value={clip.end} />
                           </span>
-                          <span className="flex items-center gap-1">
-                            <Type className="size-3" />
-                            {cues} line{cues === 1 ? "" : "s"}
-                          </span>
+                          {clipSkipped ? (
+                            <span className="flex items-center gap-1">
+                              <CaptionsOff className="size-3" />
+                              {L("No subtitles")}
+                            </span>
+                          ) : (
+                            <span className="flex items-center gap-1">
+                              <Type className="size-3" />
+                              {cues} line{cues === 1 ? "" : "s"}
+                            </span>
+                          )}
                           {insertCount > 0 ? (
                             <span className="flex items-center gap-1">
                               <Film className="size-3" />
@@ -582,11 +603,16 @@ export function Step4Export() {
                 <div className="space-y-0.5">
                   <p className="text-xs font-medium text-foreground">{L("Also export .SRT")}</p>
                   <p className="text-xs leading-relaxed text-muted-foreground">
-                    Also saves a separate .SRT file next to each video.
+                    {allSubtitlesSkipped
+                      ? L("Subtitles are skipped for all clips — no .SRT file will be saved.")
+                      : skippedSubtitleCount > 0
+                        ? L("Also saves a separate .SRT file next to each subtitled video.")
+                        : "Also saves a separate .SRT file next to each video."}
                   </p>
                 </div>
                 <Checkbox
-                  checked={exportSrt}
+                  checked={allSubtitlesSkipped ? false : exportSrt}
+                  disabled={allSubtitlesSkipped}
                   onCheckedChange={(checked) => updateExportSettings({ exportSrt: checked === true })}
                   aria-label={L("Also export .SRT file")}
                 />
@@ -743,6 +769,11 @@ export function Step4Export() {
                 <span className="flex items-center gap-1.5 text-xs font-medium text-foreground">
                   <Type className="size-3.5" />
                   {L("Burned-in subtitle styles")}
+                  {allSubtitlesSkipped ? (
+                    <Badge variant="outline" className="text-[10px] text-muted-foreground">
+                      {L("Skipped")}
+                    </Badge>
+                  ) : null}
                 </span>
                 <ChevronDown className="size-3.5 shrink-0 text-muted-foreground transition-transform group-data-[state=open]:rotate-180" />
               </CollapsibleTrigger>
@@ -758,7 +789,7 @@ export function Step4Export() {
                     {styles.thai.font} · {styles.thai.size}px · bottom margin {styles.thai.marginV}
                   </dd>
                 </dl>
-                {overlap.overlaps ? (
+                {!allSubtitlesSkipped && overlap.overlaps ? (
                   <p className="flex items-start gap-1.5 text-xs leading-relaxed text-status-warning">
                     <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
                     The two lines overlap by {Math.abs(Math.round(overlap.gap))} px at this font
@@ -825,9 +856,17 @@ export function Step4Export() {
             <p className="text-center text-[10px] text-muted-foreground">
               {running
                 ? L("Rendering your clips…")
-                : `Burned-in subtitles, ${exportSrt ? ".SRT file, " : ""}${
-                    useNvenc && encodingAvailable ? "GPU rendering" : "CPU rendering"
-                  }.`}
+                : allSubtitlesSkipped
+                  ? `${L("No subtitles")}, ${
+                      useNvenc && encodingAvailable ? "GPU rendering" : "CPU rendering"
+                    }.`
+                  : `${
+                      skippedSubtitleCount > 0
+                        ? `Burned-in subtitles (${subtitledClipCount}/${approvedClips.length})`
+                        : "Burned-in subtitles"
+                    }, ${exportSrt ? ".SRT file, " : ""}${
+                      useNvenc && encodingAvailable ? "GPU rendering" : "CPU rendering"
+                    }.`}
             </p>
           </div>
         </section>

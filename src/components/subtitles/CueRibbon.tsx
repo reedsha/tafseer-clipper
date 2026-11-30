@@ -66,6 +66,8 @@ export interface CueRibbonProps {
   externalScroll?: boolean;
   trackWidth?: number;
   hidePlayhead?: boolean;
+  /** Label shown inside the empty track when there are no cues. */
+  emptyLabel?: string;
   className?: string;
   onSelect: (id: string) => void;
   /** Select a block without jumping the playhead to `cue.start` (used on edge drags). */
@@ -98,6 +100,7 @@ export function CueRibbon({
   externalScroll = false,
   trackWidth: externalTrackWidth,
   hidePlayhead = false,
+  emptyLabel,
   className,
   onSelect,
   onSelectOnly,
@@ -467,7 +470,7 @@ export function CueRibbon({
 
       {cues.length === 0 ? (
         <span className="pointer-events-none absolute inset-x-0 top-2.5 bottom-0 flex items-center justify-center text-[11px] text-muted-foreground">
-          No subtitle lines yet
+          {emptyLabel ?? "No subtitle lines yet"}
         </span>
       ) : null}
 

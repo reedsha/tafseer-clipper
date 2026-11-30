@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { cn } from "cn";
 
+import { L } from "@/lib/i18n";
 import { CueRibbon } from "@/components/subtitles/CueRibbon";
 import { InsertRibbon } from "@/components/subtitles/InsertRibbon";
 import type { MediaInsert, SubtitleCue } from "@/lib/projectTypes";
@@ -20,6 +21,8 @@ export interface TimelineTracksProps {
   zoom: number;
   missingInsertIds?: ReadonlySet<string>;
   insertDragOver?: boolean;
+  /** True when the clip explicitly opted out of subtitles (keeps timeline scrubbable). */
+  subtitlesSkipped?: boolean;
   onZoomChange: (nextZoom: number) => void;
   onSelectCue: (id: string) => void;
   onSelectCueOnly?: (id: string) => void;
@@ -57,6 +60,7 @@ export function TimelineTracks({
   zoom,
   missingInsertIds,
   insertDragOver = false,
+  subtitlesSkipped = false,
   onZoomChange,
   onSelectCue,
   onSelectCueOnly,
@@ -208,15 +212,16 @@ export function TimelineTracks({
       >
         <div className="flex min-h-[30px] flex-[1.15] flex-col">
           <CueRibbon
-            cues={cues}
+            cues={subtitlesSkipped ? [] : cues}
             duration={duration}
-            selectedId={selectedCueId}
-            playingCueId={playingCueId}
+            selectedId={subtitlesSkipped ? null : selectedCueId}
+            playingCueId={subtitlesSkipped ? null : playingCueId}
             playhead={playhead}
             zoom={zoom}
             externalScroll
             trackWidth={trackWidth}
             hidePlayhead
+            emptyLabel={subtitlesSkipped ? L("Subtitles skipped") : undefined}
             onSelect={onSelectCue}
             onSelectOnly={onSelectCueOnly}
             onSeek={onSeek}
@@ -229,7 +234,7 @@ export function TimelineTracks({
         <div className="flex min-h-[26px] flex-1 flex-col">
           <InsertRibbon
             inserts={inserts}
-            cues={cues}
+            cues={subtitlesSkipped ? [] : cues}
             duration={duration}
             selectedId={selectedInsertId}
             playhead={playhead}

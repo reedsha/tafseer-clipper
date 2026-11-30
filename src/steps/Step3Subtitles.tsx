@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   ArrowLeftToLine,
   ArrowRightToLine,
+  CaptionsOff,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -59,6 +60,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   ResizableHandle,
@@ -551,6 +553,7 @@ export function Step3Subtitles() {
   const setSubtitles = useProjectStore((state) => state.setSubtitles);
   const setSubtitlesBatch = useProjectStore((state) => state.setSubtitlesBatch);
   const setInserts = useProjectStore((state) => state.setInserts);
+  const updateClip = useProjectStore((state) => state.updateClip);
   const selectClip = useProjectStore((state) => state.selectClip);
   const setStep = useProjectStore((state) => state.setStep);
   const updateExportSettings = useProjectStore((state) => state.updateExportSettings);
@@ -665,7 +668,28 @@ export function Step3Subtitles() {
   );
   const clipStart = selectedClip?.start ?? 0;
   const clipDuration = selectedClip ? selectedClip.end - selectedClip.start : 0;
+  const subtitlesSkipped = selectedClip?.skipSubtitles === true;
   const canPlay = Boolean(project?.sourcePath);
+
+  const handleToggleSkipSubtitles = useCallback(
+    (skip: boolean) => {
+      if (!selectedClipId) return;
+      if (skip) {
+        if (verifyJob && verifyJob.status === "running") {
+          useJobStore.getState().cancelJob(verifyJob.id);
+        }
+        if (playing && selectedClip) {
+          setOverlayMode("playhead");
+          monitorRef.current?.setRangeEnd(selectedClip.start + clipDuration);
+        }
+        setArabicReviewOpen(false);
+        setResetDialogMode(null);
+        setRebuildHint(false);
+      }
+      updateClip(selectedClipId, { skipSubtitles: skip ? true : undefined });
+    },
+    [clipDuration, playing, selectedClip, selectedClipId, updateClip, verifyJob],
+  );
 
   const historyKey = project?.id && selectedClipId ? `${project.id}:${selectedClipId}` : null;
   const { canUndo, canRedo } = useMemo(() => {
@@ -852,8 +876,10 @@ export function Step3Subtitles() {
 
     // Seed all approved clips that don't yet have a saved track (check hasOwnProperty
     // so an intentionally emptied track `[]` is never silently re-seeded).
+    // Clips with `skipSubtitles` opted out are also left unseeded until turned back on.
     const patch: Record<string, SubtitleCue[]> = {};
     for (const clip of approvedClips) {
+      if (clip.skipSubtitles) continue;
       if (Object.prototype.hasOwnProperty.call(current.subtitles, clip.id)) continue;
       const seeded = buildCuesFromTranscript(segments, {
         clipStart: clip.start,
@@ -869,7 +895,7 @@ export function Step3Subtitles() {
       if (selectedClip && patch[selectedClip.id]) return;
     }
 
-    if (!selectedClip) return;
+    if (!selectedClip || selectedClip.skipSubtitles) return;
     if (!Object.prototype.hasOwnProperty.call(current.subtitles, selectedClip.id)) return;
     const existing = current.subtitles[selectedClip.id] ?? [];
     if (existing.length === 0) return;
@@ -931,7 +957,7 @@ export function Step3Subtitles() {
    * cue boundaries do not match the word-stream rebuild.
    */
   useEffect(() => {
-    if (!selectedClip) {
+    if (!selectedClip || selectedClip.skipSubtitles) {
       setRebuildHint(false);
       return;
     }
@@ -1302,18 +1328,18 @@ export function Step3Subtitles() {
       monitorRef.current?.pause();
       return;
     }
-    if (continuousPlay) {
+    if (continuousPlay || subtitlesSkipped) {
       playClipContinuous();
       return;
     }
     if (activeCue) playCue(activeCue);
-  }, [activeCue, continuousPlay, playClipContinuous, playCue, playing]);
+  }, [activeCue, continuousPlay, playClipContinuous, playCue, playing, subtitlesSkipped]);
 
   const toggleContinuousPlay = useCallback(() => {
     const next = !continuousPlay;
     setContinuousPlay(next);
     if (playing && selectedClip) {
-      if (next) {
+      if (next || subtitlesSkipped) {
         setOverlayMode("playhead");
         monitorRef.current?.setRangeEnd(selectedClip.start + clipDuration);
       } else if (activeCue) {
@@ -1322,7 +1348,7 @@ export function Step3Subtitles() {
         monitorRef.current?.pause();
       }
     }
-  }, [activeCue, clipDuration, continuousPlay, playing, selectedClip]);
+  }, [activeCue, clipDuration, continuousPlay, playing, selectedClip, subtitlesSkipped]);
 
   const applyRate = useCallback((next: number) => {
     setRate(next);
@@ -1333,7 +1359,7 @@ export function Step3Subtitles() {
     (direction: -1 | 1) => {
       const current = monitorRef.current?.getPlaybackRate() ?? rate;
       if (direction === 1) {
-        if (continuousPlay) playClipContinuous();
+        if (continuousPlay || subtitlesSkipped) playClipContinuous();
         else if (activeCue) playCue(activeCue);
         const faster =
           SHUTTLE_RATES.find((entry) => entry > current + 0.001) ??
@@ -1346,11 +1372,11 @@ export function Step3Subtitles() {
         monitorRef.current?.seekBy(-2, true);
         return;
       }
-      if (continuousPlay) playClipContinuous();
+      if (continuousPlay || subtitlesSkipped) playClipContinuous();
       else if (activeCue) playCue(activeCue);
       applyRate(slower);
     },
-    [activeCue, applyRate, continuousPlay, playClipContinuous, playCue, rate],
+    [activeCue, applyRate, continuousPlay, playClipContinuous, playCue, rate, subtitlesSkipped],
   );
 
   const pauseShuttle = useCallback(() => {
@@ -2782,7 +2808,7 @@ export function Step3Subtitles() {
 
       if ((event.ctrlKey || event.metaKey) && !event.altKey) {
         const key = event.key.toLowerCase();
-        if (key === "enter" && event.shiftKey && activeCue) {
+        if (key === "enter" && event.shiftKey && activeCue && !subtitlesSkipped) {
           event.preventDefault();
           handleSplitAtPlayhead(activeCue);
           return;
@@ -2850,15 +2876,17 @@ export function Step3Subtitles() {
           shuttle(1);
           break;
         case "ArrowLeft":
+          if (subtitlesSkipped) break;
           event.preventDefault();
           moveCue(-1);
           break;
         case "ArrowRight":
+          if (subtitlesSkipped) break;
           event.preventDefault();
           moveCue(1);
           break;
         case "Enter":
-          if (activeCue && hasText(activeCue) && !activeCue.reviewed) {
+          if (!subtitlesSkipped && activeCue && hasText(activeCue) && !activeCue.reviewed) {
             event.preventDefault();
             setReviewed(activeCue.id, true);
             const next = nextUnchecked(activeCue.id);
@@ -2888,6 +2916,7 @@ export function Step3Subtitles() {
     setReviewed,
     settingsOpen,
     shuttle,
+    subtitlesSkipped,
     togglePlay,
   ]);
 
@@ -2935,7 +2964,7 @@ export function Step3Subtitles() {
           </div>
           <div className="flex items-center gap-1.5">
             <Badge variant="outline" className="text-[10px] tabular-nums">
-              {checkedCount}/{cues.length} checked
+              {subtitlesSkipped ? L("No subtitles") : `${checkedCount}/${cues.length} checked`}
             </Badge>
             <Badge variant="outline" className="text-[10px]">
               {(project.transcript?.language || language).toUpperCase()}
@@ -2957,9 +2986,10 @@ export function Step3Subtitles() {
           className="relative -mx-1 mt-2 flex items-end gap-1.5 overflow-x-auto px-1"
         >
           {approvedClips.map((clip, index) => {
+            const clipSkipped = clip.skipSubtitles === true;
             const clipCues = project.subtitles[clip.id] ?? [];
             const checkedInClip = clipCues.filter((cue) => cue.reviewed).length;
-            const complete = clipCues.length > 0 && checkedInClip === clipCues.length;
+            const complete = !clipSkipped && clipCues.length > 0 && checkedInClip === clipCues.length;
             const selected = clip.id === selectedClipId;
             return (
               <div
@@ -2995,12 +3025,12 @@ export function Step3Subtitles() {
                           : "border-border text-muted-foreground",
                     )}
                   >
-                    {complete ? <Check className="size-3" /> : index + 1}
+                    {complete ? <Check className="size-3" /> : clipSkipped ? "—" : index + 1}
                   </span>
                   <span className="max-w-[150px] truncate">{clip.title}</span>
                   {complete ? null : (
                     <span className="text-[10px] tabular-nums text-muted-foreground">
-                      {checkedInClip}/{clipCues.length}
+                      {clipSkipped ? L("No subtitles") : `${checkedInClip}/${clipCues.length}`}
                     </span>
                   )}
                 </Button>
@@ -3040,195 +3070,254 @@ export function Step3Subtitles() {
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
               <div className="flex items-center gap-2">
                 <h2 className="text-[13px] font-medium text-foreground">{L("Subtitle lines")}</h2>
-                <Badge variant="outline" className="text-[10px] tabular-nums">
-                  {cues.length}
-                </Badge>
-                <span className="text-xs text-muted-foreground">
-                  {maxCharsPerLine} chars per line
-                </span>
+                {subtitlesSkipped ? (
+                  <Badge variant="outline" className="text-[10px] text-muted-foreground">
+                    {L("Skipped")}
+                  </Badge>
+                ) : (
+                  <>
+                    <Badge variant="outline" className="text-[10px] tabular-nums">
+                      {cues.length}
+                    </Badge>
+                    <span className="text-xs text-muted-foreground">
+                      {maxCharsPerLine} chars per line
+                    </span>
+                  </>
+                )}
               </div>
-              <div className="flex items-center gap-1">
-                <Button
-                  size="xs"
-                  variant={filter === "all" ? "secondary" : "ghost"}
-                  aria-pressed={filter === "all"}
-                  onClick={() => setFilter("all")}
-                >
-                  {L("All")}
-                </Button>
-                <Button
-                  size="xs"
-                  variant={filter === "unchecked" ? "secondary" : "ghost"}
-                  aria-pressed={filter === "unchecked"}
-                  onClick={() => setFilter("unchecked")}
-                >
-                  {L("To check")}
-                </Button>
-                <Button size="xs" variant="outline" className="gap-1" onClick={handleAdd}>
-                  <Plus className="size-3" />
-                  {L("Add line")}
-                </Button>
+              <div className="flex flex-wrap items-center gap-1">
+                {!subtitlesSkipped ? (
+                  <>
+                    <Button
+                      size="xs"
+                      variant={filter === "all" ? "secondary" : "ghost"}
+                      aria-pressed={filter === "all"}
+                      onClick={() => setFilter("all")}
+                    >
+                      {L("All")}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant={filter === "unchecked" ? "secondary" : "ghost"}
+                      aria-pressed={filter === "unchecked"}
+                      onClick={() => setFilter("unchecked")}
+                    >
+                      {L("To check")}
+                    </Button>
+                    <Button size="xs" variant="outline" className="gap-1" onClick={handleAdd}>
+                      <Plus className="size-3" />
+                      {L("Add line")}
+                    </Button>
+                    <Separator orientation="vertical" className="mx-0.5 h-4" />
+                  </>
+                ) : null}
+                <div className="flex items-center gap-1.5 pl-0.5">
+                  <Label
+                    htmlFor="skip-subtitles-switch"
+                    className="cursor-pointer text-xs font-normal text-muted-foreground"
+                  >
+                    {L("Skip subtitles")}
+                  </Label>
+                  <Switch
+                    id="skip-subtitles-switch"
+                    size="sm"
+                    checked={subtitlesSkipped}
+                    onCheckedChange={handleToggleSkipSubtitles}
+                    aria-label={L("Skip subtitles")}
+                  />
+                </div>
               </div>
             </div>
 
-            {arabicPassages.length ? (
-              <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-card/30 px-3 py-2">
-                <Languages className="size-3.5 shrink-0 text-muted-foreground" />
-                <span className="min-w-0 flex-1 text-xs text-muted-foreground">
-                  {arabicPassages.length} Arabic passage
-                  {arabicPassages.length === 1 ? "" : "s"} · {verifiedArabicCount} verified ·{" "}
-                  {unreviewedArabicCount} to review
-                </span>
+            {subtitlesSkipped ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 py-12 text-center">
+                <CaptionsOff className="size-5 text-muted-foreground" />
+                <p className="text-xs font-medium text-foreground">
+                  {L("Subtitles skipped for this clip")}
+                </p>
+                <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
+                  {L(
+                    "This clip will export without burned-in subtitles or an .SRT file. Your subtitle lines are saved if you turn them back on. You can still set aspect ratio, framing, and media inserts on the right.",
+                  )}
+                </p>
                 <Button
-                  size="xs"
+                  size="sm"
                   variant="outline"
-                  onClick={() => setArabicReviewOpen(true)}
+                  className="mt-1"
+                  onClick={() => handleToggleSkipSubtitles(false)}
                 >
-                  Review
+                  {L("Turn subtitles back on")}
                 </Button>
               </div>
-            ) : null}
-
-            {rebuildHint ? (
-              <div className="flex shrink-0 items-start gap-2 border-b border-status-warning/30 bg-status-warning/10 px-3 py-2">
-                <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-status-warning" />
-                <div className="min-w-0 flex-1">
-                  <p className="text-xs font-medium text-foreground">
-                    These lines were cut in the middle of words
-                  </p>
-                  <p className="text-xs leading-relaxed text-muted-foreground">
-                    Rebuild them from the transcript so every line starts and ends on a whole word.
-                  </p>
-                </div>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  className="shrink-0"
-                  onClick={() => setResetDialogMode("rebuild")}
-                >
-                  {L("Rebuild lines")}
-                </Button>
-              </div>
-            ) : null}
-
-            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-1.5">
-              <span className="text-xs tabular-nums text-muted-foreground">
-                {checkedCount} of {cues.length} checked
-              </span>
-              <div className="flex items-center gap-1">
-                {verifyAll ? (
-                  <>
-                    <span className="text-[11px] tabular-nums text-muted-foreground">
-                      <NumberFlow
-                        value={verifyAll.done}
-                        suffix={`/${verifyAll.total}`}
-                        format={{ maximumFractionDigits: 0 }}
-                      />
+            ) : (
+              <>
+                {arabicPassages.length ? (
+                  <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-card/30 px-3 py-2">
+                    <Languages className="size-3.5 shrink-0 text-muted-foreground" />
+                    <span className="min-w-0 flex-1 text-xs text-muted-foreground">
+                      {arabicPassages.length} Arabic passage
+                      {arabicPassages.length === 1 ? "" : "s"} · {verifiedArabicCount} verified ·{" "}
+                      {unreviewedArabicCount} to review
                     </span>
                     <Button
                       size="xs"
-                      variant="ghost"
-                      onClick={() => {
-                        if (verifyJob) useJobStore.getState().cancelJob(verifyJob.id);
-                      }}
+                      variant="outline"
+                      onClick={() => setArabicReviewOpen(true)}
                     >
-                      Stop
+                      Review
                     </Button>
-                  </>
-                ) : arabicCount > 0 ? (
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    className="gap-1"
-                    title="Verify Quran / Fix Arabic for every line in this clip"
-                    onClick={() => void handleVerifyAll()}
-                  >
-                    <ShieldCheck className="size-3" />
-                    Check {arabicCount} Arabic
-                  </Button>
-                ) : (
-                  <span className="text-[11px] text-muted-foreground">{L("No Arabic lines")}</span>
-                )}
-              </div>
-            </div>
+                  </div>
+                ) : null}
 
-            <div className="mr-1 min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
-              <div ref={listRef} className="min-w-0 space-y-2 py-3 pl-3 pr-2">
-                {cues.length === 0 ? (
-                  <div className="flex flex-col items-center justify-center gap-2 px-6 py-12 text-center">
-                    <ScanText className="size-5 text-muted-foreground" />
-                    <p className="text-xs font-medium text-foreground">
-                      {L("No subtitle lines for this clip")}
-                    </p>
-                    <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
-                      {subtitleOnly
-                        ? L(
-                            "No speech was found in this clip. Re-transcribe on Step 1, or add a line where the playhead sits.",
-                          )
-                        : "The transcript has no speech inside this clip. Widen the cut in Find Clips, or add a line where the playhead sits."}
-                    </p>
-                    <div className="mt-1 flex items-center gap-2">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => setStep(subtitleOnly ? 1 : 2)}
-                      >
-                        {subtitleOnly ? L("Back to upload") : "Adjust clip"}
-                      </Button>
-                      <Button size="sm" className="gap-1.5" onClick={handleAdd}>
-                        <Plus className="size-3.5" />
-                        {L("Add line")}
-                      </Button>
+                {rebuildHint ? (
+                  <div className="flex shrink-0 items-start gap-2 border-b border-status-warning/30 bg-status-warning/10 px-3 py-2">
+                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-status-warning" />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-medium text-foreground">
+                        These lines were cut in the middle of words
+                      </p>
+                      <p className="text-xs leading-relaxed text-muted-foreground">
+                        Rebuild them from the transcript so every line starts and ends on a whole word.
+                      </p>
                     </div>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      className="shrink-0"
+                      onClick={() => setResetDialogMode("rebuild")}
+                    >
+                      {L("Rebuild lines")}
+                    </Button>
                   </div>
-                ) : visibleCues.length === 0 ? (
-                  <div className="flex flex-col items-center justify-center gap-1 px-6 py-12 text-center">
-                    <CheckCircle2 className="size-5 text-muted-foreground" />
-                    <p className="text-xs font-medium text-foreground">
-                      {L("Every line in this clip is checked")}
-                    </p>
-                    <p className="text-xs text-muted-foreground">
-                      {L("Switch to All to edit a line again.")}
-                    </p>
+                ) : null}
+
+                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-1.5">
+                  <span className="text-xs tabular-nums text-muted-foreground">
+                    {checkedCount} of {cues.length} checked
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {verifyAll ? (
+                      <>
+                        <span className="text-[11px] tabular-nums text-muted-foreground">
+                          <NumberFlow
+                            value={verifyAll.done}
+                            suffix={`/${verifyAll.total}`}
+                            format={{ maximumFractionDigits: 0 }}
+                          />
+                        </span>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => {
+                            if (verifyJob) useJobStore.getState().cancelJob(verifyJob.id);
+                          }}
+                        >
+                          Stop
+                        </Button>
+                      </>
+                    ) : arabicCount > 0 ? (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        className="gap-1"
+                        title="Verify Quran / Fix Arabic for every line in this clip"
+                        onClick={() => void handleVerifyAll()}
+                      >
+                        <ShieldCheck className="size-3" />
+                        Check {arabicCount} Arabic
+                      </Button>
+                    ) : (
+                      <span className="text-[11px] text-muted-foreground">{L("No Arabic lines")}</span>
+                    )}
                   </div>
-                ) : (
-                  visibleCues.map(({ cue, index }) => {
-                    const isActive = activeCue?.id === cue.id;
-                    return (
-                      <SubtitleCueRow
-                        key={cue.id}
-                        cue={cue}
-                        index={index}
-                        active={isActive}
-                        hasFollowing={
-                          Boolean(cues[index + 1]) &&
-                          (filter === "all" || !cues[index + 1]?.reviewed)
-                        }
-                        canPlay={canPlay}
-                        verifyingThis={verifyingIds.has(cue.id)}
-                        verifyAll={Boolean(verifyAll)}
-                        onPlayCue={playCue}
-                        onSelectCue={selectCue}
-                        onToggleReviewed={toggleReviewed}
-                        onCueChange={handleCueChange}
-                        onCueBlur={handleCueBlur}
-                        onSelectCaret={handleSelectCaret}
-                        onSplitAt={handleSplit}
-                        onVerify={handleVerify}
-                        onSplitCue={splitCue}
-                        canSplitAtPlayhead={isActive && canSplitAtPlayhead}
-                        canSetStartToPlayhead={isActive && canSetStartToPlayhead}
-                        canSetEndToPlayhead={isActive && canSetEndToPlayhead}
-                        onSplitAtPlayhead={handleSplitAtPlayhead}
-                        onSetEdgeToPlayhead={handleSetEdgeToPlayhead}
-                        onMerge={handleMerge}
-                        onDelete={handleDelete}
-                      />
-                    );
-                  })
-                )}
-              </div>
-            </div>
+                </div>
+
+                <div className="mr-1 min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
+                  <div ref={listRef} className="min-w-0 space-y-2 py-3 pl-3 pr-2">
+                    {cues.length === 0 ? (
+                      <div className="flex flex-col items-center justify-center gap-2 px-6 py-12 text-center">
+                        <ScanText className="size-5 text-muted-foreground" />
+                        <p className="text-xs font-medium text-foreground">
+                          {L("No subtitle lines for this clip")}
+                        </p>
+                        <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
+                          {subtitleOnly
+                            ? L(
+                                "No speech was found in this clip. Re-transcribe on Step 1, or add a line where the playhead sits.",
+                              )
+                            : "The transcript has no speech inside this clip. Widen the cut in Find Clips, or add a line where the playhead sits."}
+                        </p>
+                        <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => setStep(subtitleOnly ? 1 : 2)}
+                          >
+                            {subtitleOnly ? L("Back to upload") : "Adjust clip"}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => handleToggleSkipSubtitles(true)}
+                          >
+                            {L("Skip subtitles")}
+                          </Button>
+                          <Button size="sm" className="gap-1.5" onClick={handleAdd}>
+                            <Plus className="size-3.5" />
+                            {L("Add line")}
+                          </Button>
+                        </div>
+                      </div>
+                    ) : visibleCues.length === 0 ? (
+                      <div className="flex flex-col items-center justify-center gap-1 px-6 py-12 text-center">
+                        <CheckCircle2 className="size-5 text-muted-foreground" />
+                        <p className="text-xs font-medium text-foreground">
+                          {L("Every line in this clip is checked")}
+                        </p>
+                        <p className="text-xs text-muted-foreground">
+                          {L("Switch to All to edit a line again.")}
+                        </p>
+                      </div>
+                    ) : (
+                      visibleCues.map(({ cue, index }) => {
+                        const isActive = activeCue?.id === cue.id;
+                        return (
+                          <SubtitleCueRow
+                            key={cue.id}
+                            cue={cue}
+                            index={index}
+                            active={isActive}
+                            hasFollowing={
+                              Boolean(cues[index + 1]) &&
+                              (filter === "all" || !cues[index + 1]?.reviewed)
+                            }
+                            canPlay={canPlay}
+                            verifyingThis={verifyingIds.has(cue.id)}
+                            verifyAll={Boolean(verifyAll)}
+                            onPlayCue={playCue}
+                            onSelectCue={selectCue}
+                            onToggleReviewed={toggleReviewed}
+                            onCueChange={handleCueChange}
+                            onCueBlur={handleCueBlur}
+                            onSelectCaret={handleSelectCaret}
+                            onSplitAt={handleSplit}
+                            onVerify={handleVerify}
+                            onSplitCue={splitCue}
+                            canSplitAtPlayhead={isActive && canSplitAtPlayhead}
+                            canSetStartToPlayhead={isActive && canSetStartToPlayhead}
+                            canSetEndToPlayhead={isActive && canSetEndToPlayhead}
+                            onSplitAtPlayhead={handleSplitAtPlayhead}
+                            onSetEdgeToPlayhead={handleSetEdgeToPlayhead}
+                            onMerge={handleMerge}
+                            onDelete={handleDelete}
+                          />
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
           </section>
           )}
         </ResizablePanel>
@@ -3353,8 +3442,8 @@ export function Step3Subtitles() {
                 sourcePath={project.sourcePath}
                 clipStart={clipStart}
                 clipEnd={selectedClip.end}
-                cues={cues}
-                selectedCueId={activeCue?.id ?? null}
+                cues={subtitlesSkipped ? [] : cues}
+                selectedCueId={subtitlesSkipped ? null : (activeCue?.id ?? null)}
                 overlayMode={overlayMode}
                 playhead={playhead}
                 styles={styles}
@@ -3584,7 +3673,7 @@ export function Step3Subtitles() {
                                 type="button"
                                 size="xs"
                                 variant="outline"
-                                disabled={!activeCue}
+                                disabled={!activeCue || subtitlesSkipped}
                                 onClick={() => matchInsertToActiveCue(selectedInsert.id)}
                               >
                                 {L("Match subtitle")}
@@ -3626,7 +3715,7 @@ export function Step3Subtitles() {
                   aria-label={L("Reset subtitles")}
                   className="gap-1 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
                   title={L("Reset subtitles to default")}
-                  disabled={(project.transcript?.segments.length ?? 0) === 0}
+                  disabled={(project.transcript?.segments.length ?? 0) === 0 || subtitlesSkipped}
                   onClick={() => setResetDialogMode("reset")}
                 >
                   <RotateCcw className="size-3" />
@@ -3645,6 +3734,7 @@ export function Step3Subtitles() {
                 zoom={ribbonZoom}
                 missingInsertIds={missingInsertIds}
                 insertDragOver={insertDragOver}
+                subtitlesSkipped={subtitlesSkipped}
                 onZoomChange={setRibbonZoom}
                 onSelectCue={(cueId) => {
                   const cue = cues.find((item) => item.id === cueId);
@@ -3679,11 +3769,15 @@ export function Step3Subtitles() {
                   aria-label={
                     playing
                       ? L("Pause")
-                      : continuousPlay
+                      : continuousPlay || subtitlesSkipped
                         ? L("Play continuously")
                         : "Play the selected line"
                   }
-                  disabled={!canPlay || clipDuration <= 0 || (!continuousPlay && !activeCue)}
+                  disabled={
+                    !canPlay ||
+                    clipDuration <= 0 ||
+                    (!continuousPlay && !subtitlesSkipped && !activeCue)
+                  }
                   onClick={togglePlay}
                 >
                   {playing ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}
@@ -3708,7 +3802,7 @@ export function Step3Subtitles() {
                   variant="ghost"
                   size="icon-xs"
                   aria-label={L("Previous line")}
-                  disabled={!activeCue}
+                  disabled={!activeCue || subtitlesSkipped}
                   onClick={() => moveCue(-1)}
                 >
                   <ChevronLeft className="size-4" />
@@ -3717,7 +3811,7 @@ export function Step3Subtitles() {
                   variant="ghost"
                   size="icon-xs"
                   aria-label={L("Next line")}
-                  disabled={!activeCue}
+                  disabled={!activeCue || subtitlesSkipped}
                   onClick={() => moveCue(1)}
                 >
                   <ChevronRight className="size-4" />
@@ -4053,7 +4147,7 @@ export function Step3Subtitles() {
           <span className="max-w-[240px] truncate">{selectedClip?.title}</span>
           <span aria-hidden>·</span>
           <span className="tabular-nums">
-            {checkedCount} of {cues.length} checked
+            {subtitlesSkipped ? L("Subtitles skipped") : `${checkedCount} of ${cues.length} checked`}
           </span>
         </div>
         <div className="flex items-center gap-1.5">
@@ -4063,7 +4157,7 @@ export function Step3Subtitles() {
           <Button
             size="sm"
             className="gap-1.5"
-            disabled={cues.length === 0}
+            disabled={cues.length === 0 && !subtitlesSkipped}
             onClick={() => setStep(4)}
           >
             <Smartphone className="size-3.5" />
