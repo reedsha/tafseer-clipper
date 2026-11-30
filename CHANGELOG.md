@@ -11,6 +11,18 @@ Conventional Commit into `main`, and a `chore(release): vX.Y.Z` pull request
 appears that bumps every version anchor and regenerates this file. Merging that
 pull request creates the `vX.Y.Z` tag and starts the Windows release build.
 
+## [1.2.2](https://github.com/reedsha/tafseer-clipper/compare/v1.2.1...v1.2.2) (2026-11-30)
+
+
+### Features
+
+* **subtitles:** add per-clip Skip subtitles option in Step 3 ([7af98f3](https://github.com/reedsha/tafseer-clipper/commit/7af98f36fe70d379c6e7b5d989a47abbc53d9889))
+
+
+### Bug Fixes
+
+* **shell:** make sidecar startup non-blocking, recoverable, and diagnosable ([a920f76](https://github.com/reedsha/tafseer-clipper/commit/a920f7619fcc0a96a5325069a15affa8c8b42704))
+
 ## [1.2.1](https://github.com/reedsha/tafseer-clipper/compare/v1.2.0...v1.2.1) (2026-11-30)
 
 
