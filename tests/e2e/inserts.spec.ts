@@ -242,6 +242,7 @@ test.describe("Step 3 insert footage layer, timeline UX & collapsible sidebar", 
     const previewPanel = page.locator("#step3-preview");
     const overlay = previewPanel.locator("[data-insert-overlay]").first();
     await expect(overlay).toBeVisible();
+    await expect(overlay.locator('img[alt="slide.png"]')).toBeVisible();
     const monitorFrame = overlay.locator("..");
     const frameBox = await monitorFrame.boundingBox();
     const initialOverlayBox = await overlay.boundingBox();

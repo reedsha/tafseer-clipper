@@ -24,12 +24,29 @@ import {
 } from "@/components/ui/dialog";
 import { isDesktopRuntime } from "@/lib/projectFile";
 import { useJobStore } from "@/store/jobStore";
+import { useProjectStore } from "@/store/projectStore";
 import { useRenderStore } from "@/store/renderStore";
+
+/** Longest the quit path waits for queued session saves before exiting anyway. */
+const SAVE_FLUSH_TIMEOUT_MS = 5_000;
 
 function runningCount(): number {
   const jobs = useJobStore.getState().jobs.filter((job) => job.status === "running").length;
   const render = useRenderStore.getState().job.status === "running" ? 1 : 0;
   return jobs + render;
+}
+
+/** Let queued session saves reach disk, then quit. Quitting always happens. */
+async function quitAfterSaves(): Promise<void> {
+  try {
+    await useProjectStore.getState().flushPendingSaves(SAVE_FLUSH_TIMEOUT_MS);
+  } finally {
+    try {
+      await invoke("quit_app");
+    } catch {
+      /* The window is closing anyway; nothing useful to report. */
+    }
+  }
 }
 
 export function CloseRequestDialog() {
@@ -40,7 +57,13 @@ export function CloseRequestDialog() {
     if (!isDesktopRuntime()) return;
     let unlisten: (() => void) | undefined;
     void listen<number>("app://close-requested", (event) => {
-      setCount(typeof event.payload === "number" ? event.payload : runningCount());
+      const jobs = typeof event.payload === "number" ? event.payload : runningCount();
+      if (jobs === 0) {
+        // Only session saves were pending: no question to ask, just finish writing.
+        void quitAfterSaves();
+        return;
+      }
+      setCount(jobs);
       setOpen(true);
     }).then((stop) => {
       unlisten = stop;
@@ -54,11 +77,7 @@ export function CloseRequestDialog() {
       useRenderStore.getState().cancelRender();
     }
     setOpen(false);
-    try {
-      await invoke("quit_app");
-    } catch {
-      /* The window is closing anyway; nothing useful to report. */
-    }
+    await quitAfterSaves();
   }
 
   async function keepRunning() {

@@ -57,6 +57,7 @@ import {
 import type { HardwareTier } from "@/lib/api";
 import { NUMERIC_LIMITS } from "@/lib/settingsLimits";
 import { useProjectStore } from "@/store/projectStore";
+import { useEditableConfig } from "@/store/sessionConfig";
 import {
   BUILTIN_PRESET_IDS,
   useSettingsStore,
@@ -150,11 +151,40 @@ function Stage1Config() {
   const updateCloudStt = useSettingsStore((state) => state.updateCloudStt);
   const whisper = useSettingsStore((state) => state.whisper);
   const updateWhisper = useSettingsStore((state) => state.updateWhisper);
-  const glossary = useSettingsStore((state) => state.glossary);
-  const addGlossaryEntry = useSettingsStore((state) => state.addGlossaryEntry);
-  const updateGlossaryEntry = useSettingsStore((state) => state.updateGlossaryEntry);
-  const removeGlossaryEntry = useSettingsStore((state) => state.removeGlossaryEntry);
   const health = useSettingsStore((state) => state.sidecar.health);
+  // The spelling rules belong to the open session; with no session they change
+  // the dictionary the next session starts from.
+  const { config, update: updateConfig, scopedToSession } = useEditableConfig();
+  const glossary = config.glossary;
+
+  const addGlossaryEntry = () => {
+    const entry = { id: crypto.randomUUID(), find: "", replace: "", enabled: true };
+    useSettingsStore.setState((state) => ({
+      glossary: [...state.glossary, { ...entry }],
+    }));
+    if (scopedToSession) {
+      updateConfig({ glossary: [...glossary, { ...entry }] });
+    }
+  };
+
+  const updateGlossaryEntry = (
+    id: string,
+    patch: { find?: string; replace?: string; enabled?: boolean },
+  ) => {
+    useSettingsStore.getState().updateGlossaryEntry(id, patch);
+    if (scopedToSession) {
+      updateConfig({
+        glossary: glossary.map((entry) => (entry.id === id ? { ...entry, ...patch } : entry)),
+      });
+    }
+  };
+
+  const removeGlossaryEntry = (id: string) => {
+    useSettingsStore.getState().removeGlossaryEntry(id);
+    if (scopedToSession) {
+      updateConfig({ glossary: glossary.filter((entry) => entry.id !== id) });
+    }
+  };
 
   /** Where Cloud STT uploads: a dedicated speech service, or the AI connection. */
   const sttConnection = resolveSttConnection({ transcriptionMode, cloud, cloudStt });
@@ -420,8 +450,9 @@ function Stage2Config() {
   const ollama = useSettingsStore((state) => state.ollama);
   const updateCloud = useSettingsStore((state) => state.updateCloud);
   const updateOllama = useSettingsStore((state) => state.updateOllama);
-  const editor = useSettingsStore((state) => state.editor);
-  const updateEditor = useSettingsStore((state) => state.updateEditor);
+  // The cut buffer belongs to the open session; with no session it changes the
+  // default the next session starts from.
+  const { config, update: updateConfig } = useEditableConfig();
 
   const engineLabel = analysisMode === "cloud" ? L("AI service (cloud)") : L("This computer");
 
@@ -479,8 +510,8 @@ function Stage2Config() {
       >
         <NumberField
           ariaLabel={L("Cut buffer padding")}
-          value={editor.cutBufferSeconds}
-          onChange={(value) => updateEditor({ cutBufferSeconds: value })}
+          value={config.cutBufferSeconds}
+          onChange={(value) => updateConfig({ cutBufferSeconds: value })}
           suffix=" s"
           min={NUMERIC_LIMITS.cutBufferSeconds.min}
           max={NUMERIC_LIMITS.cutBufferSeconds.max}
@@ -1197,24 +1228,50 @@ function resolveSubtitleStyles(
 }
 
 function Stage3Config() {
-  const arabic = useSettingsStore((state) => state.arabic);
-  const thai = useSettingsStore((state) => state.thai);
-  const updateArabic = useSettingsStore((state) => state.updateArabic);
-  const updateThai = useSettingsStore((state) => state.updateThai);
+  // With a session open these edits belong to that session; with no session
+  // they change the defaults the next session starts from.
+  const {
+    config,
+    update: updateConfig,
+    updateArabic,
+    updateThai,
+    scopedToSession,
+  } = useEditableConfig();
+  const arabic = config.arabic as ArabicStyle;
+  const thai = config.thai as ThaiStyle;
+  const project = useProjectStore((state) => state.project);
   const presets = useSettingsStore((state) => state.presets);
-  const activePresetId = useSettingsStore((state) => state.activePresetId);
+  const globalActivePresetId = useSettingsStore((state) => state.activePresetId);
+  const activePresetId =
+    scopedToSession && project?.config
+      ? (project.config.stylePresetId ?? null)
+      : globalActivePresetId;
   const createPreset = useSettingsStore((state) => state.createPreset);
   const renamePreset = useSettingsStore((state) => state.renamePreset);
   const deletePreset = useSettingsStore((state) => state.deletePreset);
-  const applyPreset = useSettingsStore((state) => state.applyPreset);
+  const applyPresetGlobally = useSettingsStore((state) => state.applyPreset);
   const updatePreset = useSettingsStore((state) => state.updatePreset);
   const importedFonts = useSettingsStore((state) => state.importedFonts);
   const fontsDir = useSettingsStore((state) => state.fontsDir);
   const setImportedFonts = useSettingsStore((state) => state.setImportedFonts);
   const editor = useSettingsStore((state) => state.editor);
-  const updateEditor = useSettingsStore((state) => state.updateEditor);
 
-  const project = useProjectStore((state) => state.project);
+  /** Apply a preset to the session (or to the defaults when none is open). */
+  function applyPreset(presetId: string) {
+    const preset = presets.find((item) => item.id === presetId);
+    if (!preset) return;
+    if (scopedToSession) {
+      updateConfig({
+        arabic: { ...preset.arabic },
+        thai: { ...preset.thai },
+        stylePresetId: preset.id,
+      });
+      return;
+    }
+    applyPresetGlobally(preset.id);
+  }
+
+  const updateEditor = (patch: Parameters<typeof updateConfig>[0]) => updateConfig(patch);
 
   const fontInputRef = useRef<HTMLInputElement>(null);
   const [importingFonts, setImportingFonts] = useState(false);
@@ -1228,11 +1285,18 @@ function Stage3Config() {
   /** View-only clip frame in the preset preview; never saved in a preset. */
   const [showClip, setShowClip] = useState(false);
   const presetSnapshotRef = useRef<{
+    hadConfig: boolean;
     arabic: ArabicStyle;
     thai: ThaiStyle;
     activePresetId: string | null;
     maxCharsPerLine: number;
     subtitleMaxLines: 1 | 2;
+    /** The defaults as they were, restored when the dialog is cancelled. */
+    globalArabic: ArabicStyle;
+    globalThai: ThaiStyle;
+    globalActivePresetId: string | null;
+    globalMaxCharsPerLine: number;
+    globalSubtitleMaxLines: 1 | 2;
   } | null>(null);
 
   const fontFamilies = useMemo(() => {
@@ -1276,35 +1340,36 @@ function Stage3Config() {
 
   /** Drag/arrow moves update the live style, so saving a preset captures them. */
   const nudgePreviewLine = (kind: SubtitleLine, delta: number) => {
-    const state = useSettingsStore.getState();
     if (kind === "arabic") {
       updateArabic({
         verticalOffset: nudgeVerticalOffset(
           "arabic",
           presetAspect,
-          state.arabic.verticalOffset,
+          arabic.verticalOffset,
           delta,
         ),
       });
     } else {
       updateThai({
-        verticalOffset: nudgeVerticalOffset(
-          "thai",
-          presetAspect,
-          state.thai.verticalOffset,
-          delta,
-        ),
+        verticalOffset: nudgeVerticalOffset("thai", presetAspect, thai.verticalOffset, delta),
       });
     }
   };
 
   function openPresetDialog(preset: StylePreset | null) {
+    const global = useSettingsStore.getState();
     presetSnapshotRef.current = {
+      hadConfig: Boolean(useProjectStore.getState().project?.config),
       arabic: { ...arabic },
       thai: { ...thai },
       activePresetId,
-      maxCharsPerLine: editor.maxCharsPerLine,
-      subtitleMaxLines: editor.subtitleMaxLines,
+      maxCharsPerLine: config.maxCharsPerLine,
+      subtitleMaxLines: config.subtitleMaxLines,
+      globalArabic: { ...global.arabic },
+      globalThai: { ...global.thai },
+      globalActivePresetId: global.activePresetId,
+      globalMaxCharsPerLine: global.editor.maxCharsPerLine,
+      globalSubtitleMaxLines: global.editor.subtitleMaxLines,
     };
     if (preset) {
       applyPreset(preset.id);
@@ -1322,16 +1387,31 @@ function Stage3Config() {
     const snap = presetSnapshotRef.current;
     presetSnapshotRef.current = null;
     if (snap) {
+      // The defaults were changed while the dialog was open, so they are
+      // restored together with the session's own copy.
       useSettingsStore.setState((state) => ({
-        arabic: snap.arabic,
-        thai: snap.thai,
-        activePresetId: snap.activePresetId,
+        arabic: snap.globalArabic,
+        thai: snap.globalThai,
+        activePresetId: snap.globalActivePresetId,
         editor: {
           ...state.editor,
-          maxCharsPerLine: snap.maxCharsPerLine,
-          subtitleMaxLines: snap.subtitleMaxLines,
+          maxCharsPerLine: snap.globalMaxCharsPerLine,
+          subtitleMaxLines: snap.globalSubtitleMaxLines,
         },
       }));
+      if (scopedToSession) {
+        if (snap.hadConfig) {
+          updateConfig({
+            arabic: { ...snap.arabic },
+            thai: { ...snap.thai },
+            maxCharsPerLine: snap.maxCharsPerLine,
+            subtitleMaxLines: snap.subtitleMaxLines,
+            stylePresetId: snap.activePresetId,
+          });
+        } else {
+          useProjectStore.getState().updateProject({ config: undefined });
+        }
+      }
     }
     setPresetDialogOpen(false);
   }
@@ -1406,7 +1486,7 @@ function Stage3Config() {
                         aria-label={`Update ${preset.name} with the current style`}
                         title="Update this preset with the current style"
                         onClick={() => {
-                          updatePreset(preset.id);
+                          updatePreset(preset.id, scopedToSession ? { arabic, thai } : undefined);
                           toast.success("Preset updated", { description: preset.name });
                         }}
                       >
@@ -1643,12 +1723,24 @@ function Stage3Config() {
                   const name = presetName.trim();
                   presetSnapshotRef.current = null;
                   if (editingPresetId) {
-                    updatePreset(editingPresetId);
+                    updatePreset(
+                      editingPresetId,
+                      scopedToSession ? { arabic, thai } : undefined,
+                    );
                     renamePreset(editingPresetId, name);
+                    if (scopedToSession) {
+                      updateConfig({ stylePresetId: editingPresetId });
+                    }
                     setPresetDialogOpen(false);
                     toast.success(L("Style preset updated"), { description: name });
                   } else {
-                    createPreset(name);
+                    const createdId = createPreset(
+                      name,
+                      scopedToSession ? { arabic, thai } : undefined,
+                    );
+                    if (scopedToSession) {
+                      updateConfig({ stylePresetId: createdId });
+                    }
                     setPresetDialogOpen(false);
                     toast.success(L("Style preset saved"), { description: name });
                   }
@@ -1700,6 +1792,8 @@ function Stage4Config() {
   const updateEditor = useSettingsStore((state) => state.updateEditor);
   const project = useProjectStore((state) => state.project);
   const applyExportDefaults = useProjectStore((state) => state.applyExportDefaults);
+  // The subtitle language belongs to the open session.
+  const { config, update: updateConfig } = useEditableConfig();
 
   const templateTokens = unknownTemplateTokens(editor.filenameTemplate);
 
@@ -1771,8 +1865,8 @@ function Stage4Config() {
       >
         <Field label="Subtitle language">
           <Select
-            value={editor.language}
-            onValueChange={(value) => updateEditor({ language: value })}
+            value={config.language}
+            onValueChange={(value) => updateConfig({ language: value })}
           >
             <SelectTrigger className="w-full" aria-label="Subtitle language">
               <SelectValue />

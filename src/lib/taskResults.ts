@@ -19,8 +19,10 @@ import {
 } from "@/lib/clipMath";
 import {
   isSubtitleOnlyProject,
+  type MediaInsert,
   type ProjectClip,
   type ProjectData,
+  type ProjectProvenance,
   type SubtitleCue,
   type TranscriptData,
 } from "@/lib/projectTypes";
@@ -34,12 +36,16 @@ export type TaskResultPayload =
       transcript: TranscriptData;
       duration: number | null;
       audioPath: string | null;
+      /** Which engine produced the transcript, recorded for provenance. */
+      provenance?: ProjectProvenance;
     }
   | {
       kind: "discovery";
       /** Proposals built by the step; merged against the target project here. */
       proposals: ProjectClip[];
       replaceAll: boolean;
+      /** Which engine produced the proposals, recorded for provenance. */
+      provenance?: ProjectProvenance;
     }
   | {
       kind: "verify";
@@ -69,6 +75,31 @@ interface PendingResult {
 const PENDING_KEY = "tafseer.pendingResults.v1";
 const MAX_PENDING = 50;
 
+/**
+ * A new transcript invalidates timings, but never the editor's own work: tracks
+ * with at least one reviewed or hand-edited line survive. Untouched tracks are
+ * dropped, because they are only a restatement of the old transcript.
+ */
+function keepEditedTracks(
+  subtitles: Record<string, SubtitleCue[]>,
+): Record<string, SubtitleCue[]> {
+  const kept: Record<string, SubtitleCue[]> = {};
+  for (const [clipId, cues] of Object.entries(subtitles)) {
+    if (cues.some((cue) => cue.reviewed === true || cue.edited === true)) kept[clipId] = cues;
+  }
+  return kept;
+}
+
+/** Record what produced the session. Purely informational. */
+function withProvenance(
+  project: ProjectData,
+  provenance: ProjectProvenance | undefined,
+): ProjectData {
+  if (!provenance) return project;
+  const merged = { ...(project.provenance ?? {}), ...provenance };
+  return { ...project, provenance: merged };
+}
+
 function applyTranscribe(
   project: ProjectData,
   payload: Extract<TaskResultPayload, { kind: "transcribe" }>,
@@ -78,25 +109,34 @@ function applyTranscribe(
       payload.duration,
       payload.transcript.segments,
     );
+    // Reuse the single full-video clip id so its edited cues and inserts keep
+    // pointing at the same track across a re-transcribe.
+    const existingId = project.clips.length === 1 ? project.clips[0].id : undefined;
     const fullClip = buildFullVideoClip({
       name: project.name,
       sourceFileName: project.sourceFileName,
       duration,
+      existingId,
     });
     if (fullClip) {
-      return {
-        ...project,
-        transcriptId: payload.transcriptId,
-        transcript: payload.transcript,
-        duration: payload.duration ?? duration,
-        audioPath: payload.audioPath,
-        clips: [fullClip],
-        selectedClipId: fullClip.id,
-        // A new transcript invalidates every cue keyed by the old timing/text.
-        subtitles: {},
-        inserts: undefined,
-        step: project.step < 3 ? 3 : project.step,
-      };
+      const subtitles = keepEditedTracks(project.subtitles);
+      const inserts =
+        existingId && project.inserts?.[existingId] ? { [existingId]: project.inserts[existingId] } : undefined;
+      return withProvenance(
+        {
+          ...project,
+          transcriptId: payload.transcriptId,
+          transcript: payload.transcript,
+          duration: payload.duration ?? duration,
+          audioPath: payload.audioPath,
+          clips: [fullClip],
+          selectedClipId: fullClip.id,
+          subtitles,
+          ...(inserts ? { inserts } : { inserts: undefined }),
+          step: project.step < 3 ? 3 : project.step,
+        },
+        payload.provenance,
+      );
     }
     return {
       ...project,
@@ -112,16 +152,20 @@ function applyTranscribe(
     };
   }
 
-  return {
-    ...project,
-    transcriptId: payload.transcriptId,
-    transcript: payload.transcript,
-    duration: payload.duration,
-    audioPath: payload.audioPath,
-    // A new transcript invalidates every cue keyed by the old timing/text.
-    subtitles: {},
-    step: project.step < 2 ? 2 : project.step,
-  };
+  return withProvenance(
+    {
+      ...project,
+      transcriptId: payload.transcriptId,
+      transcript: payload.transcript,
+      duration: payload.duration,
+      audioPath: payload.audioPath,
+      // Clips survive, so an edited track still has a home. Untouched tracks are
+      // rebuilt from the new transcript instead of lingering with stale timings.
+      subtitles: keepEditedTracks(project.subtitles),
+      step: project.step < 2 ? 2 : project.step,
+    },
+    payload.provenance,
+  );
 }
 
 function applyDiscovery(
@@ -137,8 +181,9 @@ function applyDiscovery(
   // An empty re-roll means "nothing more was found", never "throw away the deck
   // the editor is reviewing". This also covers "Start over": a clean search
   // that returns nothing must not delete the kept clips and their hand-edited
-  // subtitles, which no rebuild could restore.
-  if (fresh.length === 0) return project;
+  // subtitles, which no rebuild could restore. The engine that ran is still
+  // recorded, so the session says what produced it.
+  if (fresh.length === 0) return withProvenance(project, payload.provenance);
   const merged = [...approved, ...fresh].sort((a, b) => a.start - b.start);
   const selectedClipId = merged.some((clip) => clip.id === project.selectedClipId)
     ? project.selectedClipId
@@ -150,12 +195,24 @@ function applyDiscovery(
       cleanedSubtitles[clipId] = cues;
     }
   }
-  return {
-    ...project,
-    clips: merged,
-    subtitles: cleanedSubtitles,
-    selectedClipId,
-  };
+  // Inserts are owned by a clip too: a removed clip must not leave footage
+  // pointing at a track that no longer exists (audit B15).
+  const cleanedInserts: Record<string, MediaInsert[]> = {};
+  for (const [clipId, list] of Object.entries(project.inserts ?? {})) {
+    if (validClipIds.has(clipId)) cleanedInserts[clipId] = list;
+  }
+  return withProvenance(
+    {
+      ...project,
+      clips: merged,
+      subtitles: cleanedSubtitles,
+      ...(Object.keys(cleanedInserts).length > 0
+        ? { inserts: cleanedInserts }
+        : { inserts: undefined }),
+      selectedClipId,
+    },
+    payload.provenance,
+  );
 }
 
 function applyVerify(

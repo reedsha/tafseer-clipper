@@ -11,8 +11,11 @@ import {
   type InsertFit,
   type InsertRect,
   type MediaInsert,
+  type ClipView,
   type ProjectClip,
   type ProjectData,
+  type ProjectProvenance,
+  type RenderRecord,
   type RecentProject,
   type SubtitleCue,
   type TranscriptData,
@@ -20,13 +23,17 @@ import {
   type WizardStep,
 } from "./projectTypes";
 import { DEFAULT_INSERT_RECT, MIN_INSERT_RECT_DIM } from "./insertTiming";
-import { sanitizeWindowsFileName } from "./filenameTemplate";
+import { normalizeOutputDir } from "./filenameTemplate";
 import { MIN_RENDERABLE_CLIP_SECONDS } from "./clipMath";
+import { defaultProjectConfig, normalizeProjectConfig } from "./projectConfig";
 
 export { MIN_RENDERABLE_CLIP_SECONDS };
 
 export const PROJECT_FORMAT = "tafseer-project";
+/** Schema of full, self-contained `.tafseer` files (manual Save / Save As). */
 export const PROJECT_SCHEMA_VERSION = 1;
+/** Highest envelope schema this build reads: the desktop gate (see `sessionLayout.ts`). */
+export const GATE_SCHEMA_VERSION = 2;
 export const PROJECT_EXTENSION = ".tafseer";
 
 interface TafseerFile {
@@ -47,12 +54,24 @@ export function suggestProjectFileName(project: Pick<ProjectData, "name">): stri
 }
 
 export function serializeProject(project: ProjectData, pretty = true): string {
+  // An empty history or provenance block is noise in the file: it carries no
+  // information and would only grow the gate.
+  const payload: ProjectData = {
+    ...project,
+    ...(project.renders && Object.keys(project.renders).length > 0
+      ? {}
+      : { renders: undefined }),
+    ...(project.provenance && Object.keys(project.provenance).length > 0
+      ? {}
+      : { provenance: undefined }),
+    ...(project.view && Object.keys(project.view).length > 0 ? {} : { view: undefined }),
+  };
   const file: TafseerFile = {
     format: PROJECT_FORMAT,
     schemaVersion: PROJECT_SCHEMA_VERSION,
     app: "Tafseer Clipper",
     savedAt: new Date().toISOString(),
-    project,
+    project: payload,
   };
   return pretty ? JSON.stringify(file, null, 2) : JSON.stringify(file);
 }
@@ -130,7 +149,12 @@ function normalizeInserts(value: unknown): MediaInsert[] {
     if (!isRecord(raw)) return;
     const kind = raw.kind === "image" ? "image" : raw.kind === "video" ? "video" : null;
     const path = str(raw.path).trim();
+    // `blob:` and `data:` URLs only live as long as the page that made them.
+    // A saved file must not carry one: the insert could never be found again.
+    // The browser build has no session folder and no other option, so it keeps
+    // them for the length of the session.
     if (!kind || !path) return;
+    if (/^(blob:|data:)/i.test(path) && isDesktopRuntime()) return;
     let start = Math.max(0, num(raw.start, 0));
     let end = Math.max(0, num(raw.end, start));
     if (end < start) [start, end] = [end, start];
@@ -193,13 +217,84 @@ function normalizeClips(value: unknown): ProjectClip[] {
       speechEnd,
       approved: raw.approved === true,
       createdAt: num(raw.createdAt, Date.now()),
+      // A clip saved before the speech bounds were stored separately has no
+      // `speechStart`/`speechEnd`. Marking it keeps the cut buffer from
+      // padding it a second time (audit B11) without flagging modern clips
+      // saved with `autoPad: false` or a 0 s cut buffer.
+      ...(raw.legacyBounds === true
+        ? { legacyBounds: true }
+        : raw.speechStart === undefined && raw.speechEnd === undefined
+          ? { legacyBounds: true }
+          : {}),
     });
   });
   return clips;
 }
 
-function normalizeWords(value: unknown): TranscriptWord[] | undefined {
-  if (!Array.isArray(value) || value.length === 0) return undefined;
+/** Read the "what produced this session" block. */
+function normalizeProvenance(value: unknown): ProjectProvenance | null {
+  if (!isRecord(value)) return null;
+  const result: ProjectProvenance = {};
+  if (isRecord(value.transcription)) {
+    result.transcription = {
+      mode: str(value.transcription.mode, "unknown"),
+      model: strOrNull(value.transcription.model),
+    };
+  }
+  if (isRecord(value.analysis)) {
+    result.analysis = {
+      mode: str(value.analysis.mode, "unknown"),
+      model: strOrNull(value.analysis.model),
+    };
+  }
+  if (isRecord(value.decisionSlot)) {
+    result.decisionSlot = {
+      model: strOrNull(value.decisionSlot.model),
+      format: strOrNull(value.decisionSlot.format),
+    };
+  }
+  if (value.stylePresetId !== undefined) result.stylePresetId = strOrNull(value.stylePresetId);
+  if (value.promptPresetId !== undefined) result.promptPresetId = strOrNull(value.promptPresetId);
+  return Object.keys(result).length > 0 ? result : null;
+}
+
+/** Read the "where the editor was" block. */
+function normalizeClipViews(value: unknown): Record<string, ClipView> | null {
+  if (!isRecord(value)) return null;
+  const views: Record<string, ClipView> = {};
+  for (const [clipId, raw] of Object.entries(value)) {
+    if (!isRecord(raw)) continue;
+    views[clipId] = {
+      ...(typeof raw.playhead === "number" && Number.isFinite(raw.playhead)
+        ? { playhead: Math.max(0, raw.playhead) }
+        : {}),
+      ...(raw.activeCueId !== undefined
+        ? { activeCueId: strOrNull(raw.activeCueId) }
+        : {}),
+    };
+  }
+  return Object.keys(views).length > 0 ? views : null;
+}
+
+/** Read the render history block. */
+function normalizeRenders(value: unknown): Record<string, RenderRecord> | null {
+  if (!isRecord(value)) return null;
+  const renders: Record<string, RenderRecord> = {};
+  for (const [clipId, raw] of Object.entries(value)) {
+    if (!isRecord(raw)) continue;
+    renders[clipId] = {
+      status: raw.status === "error" ? "error" : "done",
+      renderedAt: num(raw.renderedAt, 0),
+      outputPath: strOrNull(raw.outputPath),
+      srtPath: strOrNull(raw.srtPath),
+      encoder: strOrNull(raw.encoder),
+      detail: strOrNull(raw.detail),
+    };
+  }
+  return Object.keys(renders).length > 0 ? renders : null;
+}
+
+function normalizeWords(value: unknown): TranscriptWord[] | undefined {  if (!Array.isArray(value) || value.length === 0) return undefined;
   const words: TranscriptWord[] = [];
   for (const item of value) {
     if (!isRecord(item)) continue;
@@ -213,7 +308,7 @@ function normalizeWords(value: unknown): TranscriptWord[] | undefined {
   return words.length > 0 ? words : undefined;
 }
 
-function normalizeTranscript(value: unknown): TranscriptData | null {
+export function normalizeTranscript(value: unknown): TranscriptData | null {
   if (!isRecord(value) || !Array.isArray(value.segments)) return null;
   return {
     language: strOrNull(value.language),
@@ -277,6 +372,15 @@ function normalizeProject(raw: unknown): ProjectData {
     if (Object.keys(parsedInserts).length > 0) inserts = parsedInserts;
   }
 
+  // The session's own settings block. It is validated against the global
+  // defaults, so a malformed block is dropped and the session keeps following
+  // the globals instead of rendering with a half-read style.
+  const config = normalizeProjectConfig(project.config, defaultProjectConfig());
+
+  const provenance = normalizeProvenance(project.provenance);
+  const renders = normalizeRenders(project.renders);
+  const view = normalizeClipViews(project.view);
+
   return {
     schemaVersion: 1,
     id: str(project.id) || crypto.randomUUID(),
@@ -329,13 +433,20 @@ function normalizeProject(raw: unknown): ProjectData {
         exportRaw.filenameTemplate,
         DEFAULT_EXPORT_SETTINGS.filenameTemplate,
       ),
-      outputDir: strOrNull(exportRaw.outputDir),
+      outputDir: normalizeOutputDir(strOrNull(exportRaw.outputDir)),
     },
     createdAt: num(project.createdAt, Date.now()),
     updatedAt: num(project.updatedAt, Date.now()),
     // Sessions saved before this field existed inherit updatedAt so their
     // Today/Yesterday grouping keeps working.
     lastActivityAt: num(project.lastActivityAt, num(project.updatedAt, Date.now())),
+    // Additive block: absent in every project saved before it existed. When it
+    // is present it is the session's own settings; when it is missing the
+    // session follows the global defaults.
+    ...(config ? { config } : {}),
+    ...(provenance ? { provenance } : {}),
+    ...(renders && Object.keys(renders).length > 0 ? { renders } : {}),
+    ...(view && Object.keys(view).length > 0 ? { view } : {}),
   };
 }
 
@@ -346,10 +457,36 @@ export function parseProjectFile(text: string): ProjectData {
   } catch {
     throw new Error("This file is not valid JSON.");
   }
+  return parseProjectPayload(payload);
+}
+
+/**
+ * Whether an opened file was a session gate whose companions are missing.
+ *
+ * A gate is the session's mutable state; its transcript lives in a separate
+ * file beside it. A gate opened on its own therefore has no transcript, and
+ * the editor has to say so instead of showing an empty session as if the
+ * lecture had never been transcribed.
+ */
+export function gateWithoutCompanions(text: string): boolean {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (!isRecord(payload)) return false;
+  if (!isRecord(payload.companions)) return false;
+  const transcriptId = payload.companions.transcriptId;
+  return typeof transcriptId === "string" && transcriptId.length > 0;
+}
+
+/** Validate and normalize an already-parsed envelope (full file or desktop gate). */
+export function parseProjectPayload(payload: unknown): ProjectData {
   if (!isRecord(payload) || payload.format !== PROJECT_FORMAT) {
     throw new Error("This is not a Tafseer Clipper .tafseer project file.");
   }
-  if (num(payload.schemaVersion, 0) > PROJECT_SCHEMA_VERSION) {
+  if (num(payload.schemaVersion, 0) > GATE_SCHEMA_VERSION) {
     throw new Error(
       "This project was saved by a newer app version. Update Tafseer Clipper and try again.",
     );
@@ -537,8 +674,18 @@ function pickFileWithInput(): Promise<File | null> {
   });
 }
 
+/** A session opened from a file, with what came with it. */
+export interface OpenedProject {
+  project: ProjectData;
+  /**
+   * `"missing"` when the file was a session gate whose transcript was not
+   * beside it, so the editor can say the transcript is gone.
+   */
+  transcriptStatus: "none" | "attached" | "missing" | "mismatch";
+}
+
 /** Open a `.tafseer` file from disk. Returns `null` when the picker is dismissed. */
-export async function openProjectFile(): Promise<ProjectData | null> {
+export async function openProjectFile(): Promise<OpenedProject | null> {
   if (isDesktopRuntime()) {
     const { open } = await import("@tauri-apps/plugin-dialog");
     const { readTextFile } = await import("@tauri-apps/plugin-fs");
@@ -551,7 +698,11 @@ export async function openProjectFile(): Promise<ProjectData | null> {
     }
     const path = Array.isArray(selected) ? selected[0] : selected;
     if (!path) return null;
-    return parseProjectFile(await readTextFile(path));
+    const text = await readTextFile(path);
+    return {
+      project: parseProjectFile(text),
+      transcriptStatus: gateWithoutCompanions(text) ? "missing" : "none",
+    };
   }
 
   const picker = (window as WindowWithFileSystemAccess).showOpenFilePicker;
@@ -564,7 +715,11 @@ export async function openProjectFile(): Promise<ProjectData | null> {
       });
       if (!handle) return null;
       const file = await handle.getFile();
-      return parseProjectFile(await file.text());
+      const text = await file.text();
+      return {
+        project: parseProjectFile(text),
+        transcriptStatus: gateWithoutCompanions(text) ? "missing" : "none",
+      };
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return null;
       throw error;
@@ -573,22 +728,26 @@ export async function openProjectFile(): Promise<ProjectData | null> {
 
   const file = await pickFileWithInput();
   if (!file) return null;
-  return parseProjectFile(await file.text());
+  const text = await file.text();
+  return {
+    project: parseProjectFile(text),
+    transcriptStatus: gateWithoutCompanions(text) ? "missing" : "none",
+  };
 }
 
 /* -------------------------------------------------------------------------- */
 /* Auto-save journal (localStorage)                                            */
 /* -------------------------------------------------------------------------- */
 
-const AUTOSAVE_PREFIX = "tafseer.autosave.v1.";
+export const AUTOSAVE_PREFIX = "tafseer.autosave.v1.";
 
 function autosaveKey(projectId: string): string {
   return `${AUTOSAVE_PREFIX}${projectId}`;
 }
 
 export function writeAutosave(project: ProjectData): boolean {
-  // In the desktop runtime the full `.tafseer` state lives on disk (see
-  // writeAutosaveFile); localStorage only keeps the lightweight session index.
+  // In the desktop runtime sessions live in the session store (see
+  // projectStorage.ts); this journal is the browser-only fallback.
   if (isDesktopRuntime()) return true;
   try {
     localStorage.setItem(
@@ -656,197 +815,15 @@ export function listAutosavedProjectIds(): string[] {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Durable auto-save (Tauri plugin-fs)                                         */
+/* Runtime detection                                                           */
 /* -------------------------------------------------------------------------- */
 
 /**
- * `true` when the renderer runs inside the Tauri shell, where `plugin-fs` is
- * available. Plain-browser builds skip disk auto-save entirely.
+ * `true` when the renderer runs inside the Tauri shell, where sessions live in
+ * the desktop session store (see `projectStorage.ts`). Plain-browser builds
+ * keep the localStorage journal instead.
  */
 export function isDesktopRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-/** Default folder under `<appLocalDataDir>` used when Settings sets no folder. */
-const DISK_AUTOSAVE_FOLDER = "projects";
-
-/** Maps a project id to the last disk path written, so reads need no listing. */
-const AUTOSAVE_PATH_PREFIX = "tafseer.autosave.disk.v1.";
-
-function autosavePathKey(projectId: string): string {
-  return `${AUTOSAVE_PATH_PREFIX}${projectId}`;
-}
-
-function rememberAutosavePath(projectId: string, filePath: string): void {
-  try {
-    localStorage.setItem(autosavePathKey(projectId), filePath);
-  } catch {
-    /* Storage unavailable — reads can still fall back to the derived name. */
-  }
-}
-
-function readRememberedAutosavePath(projectId: string): string | null {
-  try {
-    return localStorage.getItem(autosavePathKey(projectId));
-  } catch {
-    return null;
-  }
-}
-
-function forgetAutosavePath(projectId: string): void {
-  try {
-    localStorage.removeItem(autosavePathKey(projectId));
-  } catch {
-    /* Storage unavailable — nothing to clean up. */
-  }
-}
-
-function shortProjectId(projectId: string): string {
-  return projectId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8) || "project";
-}
-
-/** `<sanitized name>-<short id>.tafseer` — the durable auto-save file name. */
-export function diskAutosaveFileName(project: Pick<ProjectData, "id" | "name">): string {
-  const base = sanitizeWindowsFileName(project.name, "project").slice(0, 80);
-  return `${base}-${shortProjectId(project.id)}${PROJECT_EXTENSION}`;
-}
-
-/** `storage.projectFolder` when set, else `<appLocalDataDir>/projects`. */
-async function resolveAutosaveFolder(projectFolder: string): Promise<string> {
-  const trimmed = projectFolder.trim();
-  if (trimmed) return trimmed;
-  const { appLocalDataDir, join } = await import("@tauri-apps/api/path");
-  return join(await appLocalDataDir(), DISK_AUTOSAVE_FOLDER);
-}
-
-/**
- * Write a compact `.tafseer` snapshot to the durable auto-save folder.
- * Returns the absolute path; throws when the write fails so the store can
- * surface `lastAutosaveError`. Only call this from {@link isDesktopRuntime}.
- */
-export async function writeAutosaveFile(
-  project: ProjectData,
-  projectFolder: string,
-): Promise<string> {
-  const fs = await import("@tauri-apps/plugin-fs");
-  const { join, appLocalDataDir } = await import("@tauri-apps/api/path");
-  const trimmed = projectFolder.trim();
-
-  // Try to grant scope for a user-selected folder on any drive (TAU-01).
-  let primaryFolder = trimmed;
-  let usedFallback = false;
-  if (trimmed) {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("grant_project_folder_scope", { folderPath: trimmed });
-    } catch {
-      primaryFolder = "";
-    }
-  }
-
-  const fallbackFolder = await join(await appLocalDataDir(), DISK_AUTOSAVE_FOLDER);
-
-  const writeOnce = async (folder: string): Promise<string> => {
-    await fs.mkdir(folder, { recursive: true });
-    const filePath = await join(folder, diskAutosaveFileName(project));
-    await writeProjectAtomicDesktop(
-      filePath,
-      serializeProject({ ...project, updatedAt: Date.now() }, false),
-    );
-    rememberAutosavePath(project.id, filePath);
-    return filePath;
-  };
-
-  if (primaryFolder) {
-    try {
-      return await writeOnce(primaryFolder);
-    } catch {
-      usedFallback = true;
-      // Fall through to the local backup folder.
-    }
-  } else if (trimmed) {
-    usedFallback = true;
-  }
-
-  const savedPath = await writeOnce(fallbackFolder);
-  if (usedFallback) {
-    throw new Error("Custom folder not writable; saved to local backup");
-  }
-  return savedPath;
-}
-
-/**
- * Read the durable auto-save for a project. Never throws: returns `null` when
- * the app is not running in Tauri, the file is missing, or the payload is bad.
- */
-export async function readAutosaveFile(
-  projectId: string,
-  projectFolder: string,
-  projectName?: string,
-): Promise<ProjectData | null> {
-  if (!isDesktopRuntime()) return null;
-  try {
-    const fs = await import("@tauri-apps/plugin-fs");
-    const { join } = await import("@tauri-apps/api/path");
-    const folder = await resolveAutosaveFolder(projectFolder);
-    const candidates: string[] = [];
-    const remembered = readRememberedAutosavePath(projectId);
-    if (remembered) candidates.push(remembered);
-    if (projectName !== undefined) {
-      candidates.push(
-        await join(folder, diskAutosaveFileName({ id: projectId, name: projectName })),
-      );
-    }
-    for (const filePath of candidates) {
-      try {
-        if (!(await fs.exists(filePath))) continue;
-        const project = parseProjectFile(await fs.readTextFile(filePath));
-        rememberAutosavePath(projectId, filePath);
-        return project;
-      } catch {
-        /* Try the next candidate if one copy is missing or unreadable. */
-      }
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Delete the durable auto-save for a project. Never throws: returns `true` when
- * at least one file was removed.
- */
-export async function deleteAutosaveFile(
-  projectId: string,
-  projectFolder: string,
-  projectName?: string,
-): Promise<boolean> {
-  if (!isDesktopRuntime()) return false;
-  try {
-    const fs = await import("@tauri-apps/plugin-fs");
-    const { join } = await import("@tauri-apps/api/path");
-    const folder = await resolveAutosaveFolder(projectFolder);
-    const candidates = new Set<string>();
-    const remembered = readRememberedAutosavePath(projectId);
-    if (remembered) candidates.add(remembered);
-    if (projectName !== undefined) {
-      candidates.add(await join(folder, diskAutosaveFileName({ id: projectId, name: projectName })));
-    }
-    let removed = false;
-    for (const filePath of candidates) {
-      try {
-        if (await fs.exists(filePath)) {
-          await fs.remove(filePath);
-          removed = true;
-        }
-      } catch {
-        /* Keep trying the remaining candidates. */
-      }
-    }
-    forgetAutosavePath(projectId);
-    return removed;
-  } catch {
-    return false;
-  }
-}

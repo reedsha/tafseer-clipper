@@ -89,11 +89,24 @@ supports 8.1+, and WebView2 is installed by the NSIS bootstrapper when missing
 
 ## 6. Persistence and resume
 
-- [ ] Auto-save writes a `.tafseer` snapshot to the project folder (default `<appLocalDataDir>/projects`, or Settings → Storage → Project folder).
-- [ ] Restarting the app and resuming from Recent restores step, clips and subtitles.
-- [ ] Resuming after a sidecar restart does **not** require re-transcription (transcripts persisted on disk).
+- [ ] Auto-save writes a session folder under `%LOCALAPPDATA%\com.muham.tafseer-clipper\projects\<session-id>\` (`session.tafseer`, `transcript.json`, `peaks.bin`). There is no folder picker in Settings.
+- [ ] Restarting the app and resuming from Sessions restores step, clips and subtitles.
+- [ ] Resuming after a sidecar restart does **not** require re-transcription (transcripts persisted in the session folder).
+- [ ] Deleting a session moves its folder to `projects\trash\`; a 29-day-old folder is kept and a 31-day-old folder is purged on launch.
+- [ ] Deleting `projects\index.json` and relaunching rebuilds the session list from the folders; deleting browser `localStorage` does not remove sessions.
 - [ ] Replacing the lecture clears old subtitle tracks; Recent entries do not multiply.
 - [ ] Settings (API keys, fonts, glossary, presets) survive restart; deleting all presets stays deleted after restart.
+
+## 6b. Session bundles
+
+- [ ] Ctrl + K → "Export session bundle (.zip)" writes a `.tafseer.zip` holding the session folder, its media and the fonts its styles use.
+- [ ] Importing that bundle on a second machine creates a **new** session (the original is untouched) and opens it with its clips, subtitles and styles.
+- [ ] The imported session's imported fonts are installed and registered, so the rendered subtitles use the same faces.
+- [ ] The imported session's inserts resolve to their media, and the preview and the export both show them.
+- [ ] A bundle without a transcript opens with the "transcript missing" notice instead of failing.
+- [ ] Importing the same bundle twice creates two separate sessions.
+- [ ] A `.tafseer` file from an older release still opens; a gate opened on its own opens with the "transcript missing" notice.
+- [ ] A bundle whose file list does not match its manifest is refused with a readable message.
 
 ## 7. Updater
 
@@ -104,9 +117,11 @@ supports 8.1+, and WebView2 is installed by the NSIS bootstrapper when missing
 
 ## 8. Uninstall / reinstall
 
-- [ ] Uninstall from Windows Settings removes program files; user data (`%LOCALAPPDATA%\Tafseer Clipper`) is preserved.
-- [ ] Reinstall finds existing fonts/projects and works without reconfiguration.
+- [ ] Uninstall from Windows Settings removes program files; user data (`%LOCALAPPDATA%\Tafseer Clipper` and `%LOCALAPPDATA%\com.muham.tafseer-clipper`) is preserved.
+- [ ] Installing this build over the previous version leaves every `projects\<session-id>\` folder byte-identical (compare a checksum before and after).
+- [ ] Reinstall finds existing fonts/sessions and works without reconfiguration.
 - [ ] Uninstall leaves no running sidecar/ffmpeg processes and no firewall prompts.
+- [ ] Copying `%LOCALAPPDATA%\com.muham.tafseer-clipper\projects\` to another machine (or restoring it from a backup) restores every session, transcript and waveform.
 
 ## 9. Diagnostics
 

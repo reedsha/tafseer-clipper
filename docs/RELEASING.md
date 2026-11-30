@@ -260,6 +260,21 @@ once Authenticode credentials are configured, to restore fail-closed.
 - Keep the updater private key backed up offline. Losing it (or its password)
   makes future updates impossible to sign.
 
+### User data is never touched by an update
+
+An update replaces program files only. The user's lectures live in
+`%LOCALAPPDATA%\com.muham.tafseer-clipper\projects\`, outside the install
+folder, and the installer and uninstaller hooks never write there. Verify this
+on a real Windows box before every release:
+
+1. Note the session count and the checksum of one `session.tafseer`.
+2. Install the new version over the old one.
+3. Confirm the session count and the checksum are unchanged.
+4. Uninstall, reinstall, and confirm the sessions are still there.
+
+A release that deletes or rewrites a session folder is a data-loss incident,
+not a bug. See `RELEASE_CHECKLIST.md` §6 and §8.
+
 ## 8. GPU acceleration pack (optional)
 
 GPU transcription is **optional and hardware-agnostic in user-facing copy**: no

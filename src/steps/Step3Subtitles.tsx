@@ -91,7 +91,6 @@ import {
   probeInsertMedia,
   probeMediaSrc,
   readClipboardFilePaths,
-  saveClipboardImage,
   subscribeNativeDrops,
   toMediaSrc,
   type InsertMediaPick,
@@ -120,6 +119,8 @@ import {
 import { deliverTaskResult, useJobStore, useTaskJob } from "@/store/jobStore";
 import { useProjectStore } from "@/store/projectStore";
 import { useSettingsStore } from "@/store/settingsStore";
+import { useSessionConfig } from "@/store/sessionConfig";
+import { ownSessionAsset, resolveInsertPath } from "@/lib/sessionAssets";
 import { useUiStore } from "@/store/uiStore";
 import {
   splitAtWordBoundary,
@@ -553,17 +554,39 @@ export function Step3Subtitles() {
   const selectClip = useProjectStore((state) => state.selectClip);
   const setStep = useProjectStore((state) => state.setStep);
   const updateExportSettings = useProjectStore((state) => state.updateExportSettings);
+  const updateProjectConfig = useProjectStore((state) => state.updateProjectConfig);
 
-  const arabicSettings = useSettingsStore((state) => state.arabic);
-  const thaiSettings = useSettingsStore((state) => state.thai);
-  const updateArabic = useSettingsStore((state) => state.updateArabic);
-  const updateThai = useSettingsStore((state) => state.updateThai);
-  const maxCharsPerLine = useSettingsStore((state) => state.editor.maxCharsPerLine);
-  const maxLines = useSettingsStore((state) => state.editor.subtitleMaxLines);
-  const language = useSettingsStore((state) => state.editor.language);
+  // The session's own settings: a saved lecture keeps the look it was made
+  // with, whatever the global defaults say now.
+  const sessionConfig = useSessionConfig();
+  const arabicSettings = sessionConfig.arabic;
+  const thaiSettings = sessionConfig.thai;
+  const maxCharsPerLine = sessionConfig.maxCharsPerLine;
+  const maxLines = sessionConfig.subtitleMaxLines;
+  const language = sessionConfig.language;
   const presets = useSettingsStore((state) => state.presets);
-  const activePresetId = useSettingsStore((state) => state.activePresetId);
-  const applyPreset = useSettingsStore((state) => state.applyPreset);
+  const globalActivePresetId = useSettingsStore((state) => state.activePresetId);
+  const applyPresetGlobally = useSettingsStore((state) => state.applyPreset);
+  const activePresetId = project?.config
+    ? (project.config.stylePresetId ?? null)
+    : globalActivePresetId;
+
+  const applyPreset = useCallback(
+    (presetId: string) => {
+      const preset = presets.find((item) => item.id === presetId);
+      if (!preset) return;
+      if (useProjectStore.getState().project) {
+        updateProjectConfig({
+          arabic: { ...preset.arabic },
+          thai: { ...preset.thai },
+          stylePresetId: preset.id,
+        });
+        return;
+      }
+      applyPresetGlobally(preset.id);
+    },
+    [presets, updateProjectConfig, applyPresetGlobally],
+  );
 
   const openConfig = useUiStore((state) => state.openConfig);
   const settingsOpen = useUiStore((state) => state.settingsOpen);
@@ -1085,10 +1108,16 @@ export function Step3Subtitles() {
   /* Reset the transport when the editor moves to another clip. */
   useEffect(() => {
     lastTextEditRef.current = null;
-    setActiveCueId(null);
+    // The session remembers where the editor was in each clip, so returning to
+    // a clip puts the playhead back where it was left. Read via getState() so
+    // debounced view saves never re-run this transport reset mid-edit.
+    const saved = selectedClipId
+      ? useProjectStore.getState().project?.view?.[selectedClipId]
+      : undefined;
+    setActiveCueId(saved?.activeCueId ?? null);
     setSelectedInsertId(null);
     setInsertPopoverOpen(false);
-    setPlayhead(0);
+    setPlayhead(saved?.playhead ?? 0);
     setPlaying(false);
     setRate(1);
     setRibbonZoom(1);
@@ -1096,17 +1125,40 @@ export function Step3Subtitles() {
     monitorRef.current?.setPlaybackRate(1);
   }, [selectedClipId]);
 
-  /* Park the monitor on the first line (or the clip's first frame) once the
-     cue list for this clip is known. Editing text does not re-seek: the key is
+  /* Park the monitor on the saved playhead, or on the first line once the cue
+     list for this clip is known. Editing text does not re-seek: the key is
      the clip plus its first cue id. */
   useEffect(() => {
     if (!selectedClip) return;
     const key = `${selectedClip.id}:${cues[0]?.id ?? "empty"}`;
     if (seekKeyRef.current === key) return;
     seekKeyRef.current = key;
-    monitorRef.current?.seekTo(selectedClip.start + (cues[0]?.start ?? 0) + 0.05);
-    setPlayhead(cues[0]?.start ?? 0);
+    const saved = useProjectStore.getState().project?.view?.[selectedClip.id];
+    const clipLen = Math.max(0, selectedClip.end - selectedClip.start);
+    const hasSaved =
+      typeof saved?.playhead === "number" && Number.isFinite(saved.playhead);
+    const initialPlayhead = hasSaved
+      ? Math.min(clipLen, Math.max(0, saved.playhead as number))
+      : (cues[0]?.start ?? 0);
+    monitorRef.current?.seekTo(
+      selectedClip.start + initialPlayhead + (hasSaved ? 0 : 0.05),
+    );
+    setPlayhead(initialPlayhead);
   }, [selectedClip, cues]);
+
+  /* Remember where the editor was, so returning to the clip restores it. The
+     write is debounced: the playhead moves on every frame while playing, and
+     the session must not be written for each of them. */
+  const setClipView = useProjectStore((state) => state.setClipView);
+  const viewSaveRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (!selectedClipId) return;
+    window.clearTimeout(viewSaveRef.current);
+    viewSaveRef.current = window.setTimeout(() => {
+      setClipView(selectedClipId, { playhead, activeCueId });
+    }, 1_500);
+    return () => window.clearTimeout(viewSaveRef.current);
+  }, [playhead, activeCueId, selectedClipId, setClipView]);
 
   /* Keep the active clip chip in view in the queue. */
   useEffect(() => {
@@ -1159,19 +1211,29 @@ export function Step3Subtitles() {
 
   /** Drag/arrow positioning writes the same style fields the preset captures. */
   const nudgeMonitorLine = (kind: SubtitleLine, delta: number) => {
-    const state = useSettingsStore.getState();
     if (kind === "arabic") {
-      updateArabic({
-        verticalOffset: nudgeVerticalOffset(
-          "arabic",
-          resolution,
-          state.arabic.verticalOffset,
-          delta,
-        ),
+      updateProjectConfig({
+        arabic: {
+          ...arabicSettings,
+          verticalOffset: nudgeVerticalOffset(
+            "arabic",
+            resolution,
+            arabicSettings.verticalOffset,
+            delta,
+          ),
+        },
       });
     } else {
-      updateThai({
-        verticalOffset: nudgeVerticalOffset("thai", resolution, state.thai.verticalOffset, delta),
+      updateProjectConfig({
+        thai: {
+          ...thaiSettings,
+          verticalOffset: nudgeVerticalOffset(
+            "thai",
+            resolution,
+            thaiSettings.verticalOffset,
+            delta,
+          ),
+        },
       });
     }
   };
@@ -1479,9 +1541,13 @@ export function Step3Subtitles() {
     let cancelled = false;
     void (async () => {
       const next = new Set<string>();
+      const sessionId = useProjectStore.getState().project?.id ?? null;
       for (const item of inserts) {
-        if (/^(https?:|data:|blob:)/i.test(item.path)) continue;
-        const src = toMediaSrc(item.path);
+        // A relative path belongs to the session folder and is resolved
+        // against it, so a missing asset is detected there too.
+        const absolute = await resolveInsertPath(sessionId, item.path);
+        if (!absolute) continue;
+        const src = toMediaSrc(absolute);
         if (!src) continue;
         const probe = await probeMediaSrc(src);
         if (!probe.ok && probe.status !== null) {
@@ -1507,9 +1573,31 @@ export function Step3Subtitles() {
       let anyTrimmed = false;
 
       for (const pick of picks) {
+        // The session owns its media: the file is copied into the session's
+        // `assets/` folder and the project records a relative path, so the
+        // session still works when it is moved to another machine.
+        let ownedPath: string | null = null;
+        try {
+          ownedPath = await ownSessionAsset(projectNow.id, pick);
+          if (ownedPath && pick.path.startsWith("blob:")) {
+            URL.revokeObjectURL(pick.path);
+          }
+        } catch (error) {
+          toast.error("Could not store the media", {
+            description: `${pick.name}: ${error instanceof Error ? error.message : String(error)}`,
+          });
+          continue;
+        }
+        const insertPath = ownedPath ?? pick.path;
+
         let meta: { duration: number | null; width: number | null; height: number | null };
         try {
-          meta = await probeInsertMedia(pick.path, pick.kind);
+          // The probe needs a real file, so the absolute path is used here.
+          const probePath = await resolveInsertPath(
+            ownedPath ? projectNow.id : null,
+            insertPath,
+          );
+          meta = await probeInsertMedia(probePath ?? insertPath, pick.kind);
         } catch (error) {
           toast.error("Could not load media", {
             description: `${pick.name}: ${error instanceof Error ? error.message : String(error)}`,
@@ -1544,7 +1632,7 @@ export function Step3Subtitles() {
         const created: MediaInsert = {
           id: crypto.randomUUID(),
           kind: pick.kind,
-          path: pick.path,
+          path: insertPath,
           name: pick.name,
           start: placement.start,
           end: placement.end,
@@ -1745,7 +1833,21 @@ export function Step3Subtitles() {
       const latestCues = projectNow?.subtitles[selectedClipId] ?? [];
       const latestInserts = projectNow?.inserts?.[selectedClipId] ?? [];
       const target = latestInserts.find((item) => item.id === insertId);
-      if (!target) return;
+      if (!target || !projectNow) return;
+      // The replacement is owned by the session too, so it travels with the
+      // session and cannot be lost when the original file is moved.
+      let ownedPath: string | null = null;
+      try {
+        ownedPath = await ownSessionAsset(projectNow.id, pick);
+        if (ownedPath && pick.path.startsWith("blob:")) {
+          URL.revokeObjectURL(pick.path);
+        }
+      } catch (error) {
+        toast.error("Could not store the media", {
+          description: `${pick.name}: ${error instanceof Error ? error.message : String(error)}`,
+        });
+        return;
+      }
       const end =
         pick.kind === "video" && meta.duration !== null
           ? Math.min(target.end, target.start + meta.duration)
@@ -1758,7 +1860,7 @@ export function Step3Subtitles() {
             ? {
                 ...item,
                 kind: pick.kind,
-                path: pick.path,
+                path: ownedPath ?? pick.path,
                 name: pick.name,
                 sourceStart: 0,
                 sourceDuration: meta.duration,
@@ -1864,7 +1966,6 @@ export function Step3Subtitles() {
         return;
       }
 
-      const projectId = useProjectStore.getState().project?.id ?? "default";
       const items = Array.from(event.clipboardData?.items ?? []);
       const files = Array.from(event.clipboardData?.files ?? []);
 
@@ -1895,19 +1996,32 @@ export function Step3Subtitles() {
               }
             }
             if (blob.type.startsWith("image/") || classifyInsertFile(blob.name) === "image") {
-              try {
-                const saved = await saveClipboardImage(projectId, blob, blob.name);
-                if (saved) picks.push(saved);
-              } catch (error) {
-                toast.error("Could not paste image", {
-                  description: error instanceof Error ? error.message : String(error),
-                });
-              }
-            } else if (blob.type.startsWith("video/") || classifyInsertFile(blob.name) === "video") {
+              // A pasted blob only lives as long as this page, so it is
+              // materialized into the session's assets folder.
+              const imgExt = blob.type.toLowerCase().includes("jpeg")
+                ? "jpg"
+                : blob.type.toLowerCase().includes("webp")
+                  ? "webp"
+                  : blob.type.toLowerCase().includes("gif")
+                    ? "gif"
+                    : "png";
               picks.push({
                 path: URL.createObjectURL(blob),
-                name: blob.name || "pasted-video.mp4",
+                name: blob.name || `pasted-image.${imgExt}`,
+                kind: "image",
+                file: blob,
+              });
+            } else if (blob.type.startsWith("video/") || classifyInsertFile(blob.name) === "video") {
+              const vidExt = blob.type.toLowerCase().includes("webm")
+                ? "webm"
+                : blob.type.toLowerCase().includes("quicktime")
+                  ? "mov"
+                  : "mp4";
+              picks.push({
+                path: URL.createObjectURL(blob),
+                name: blob.name || `pasted-video.${vidExt}`,
                 kind: "video",
+                file: blob,
               });
             }
           }

@@ -13,7 +13,10 @@
 
 import { create } from "zustand";
 
+import { isDesktopRuntime } from "@/lib/projectFile";
+import { projectStorage } from "@/lib/projectStorage";
 import {
+  applyTaskResult,
   queuePendingResult,
   type TaskKind,
   type TaskResultPayload,
@@ -83,14 +86,32 @@ function newJobId(): string {
   return `job-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
-/** Apply to the open project when it matches; otherwise persist for later. */
+/**
+ * Apply to the open project when it matches; otherwise persist for later.
+ *
+ * In the desktop app a result for a closed session is merged straight into that
+ * session's folder on disk, so it is durable and survives a restart. The
+ * browser journal remains the fallback for the browser build and the test
+ * harness, where there is no session folder.
+ */
 export function deliverTaskResult(projectId: string, payload: TaskResultPayload): void {
   const store = useProjectStore.getState();
   if (store.project?.id === projectId) {
     store.applyTaskResult(projectId, payload);
-  } else {
-    queuePendingResult(projectId, payload);
+    return;
   }
+  if (isDesktopRuntime()) {
+    projectStorage.mergeInto(
+      projectId,
+      (project) => applyTaskResult(project, payload),
+      // The session has no folder on disk (never saved, or deleted while the
+      // job ran): keep the result in the journal so it is applied when the
+      // session opens instead of being lost.
+      () => queuePendingResult(projectId, payload),
+    );
+    return;
+  }
+  queuePendingResult(projectId, payload);
 }
 
 function deliverPartial(projectId: string, payload: TaskResultPayload): void {

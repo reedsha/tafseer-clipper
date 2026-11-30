@@ -371,6 +371,11 @@ export interface InsertMediaPick {
   path: string;
   name: string;
   kind: InsertKind;
+  /**
+   * The picked file itself, when the platform gave one. The session copies it
+   * into its own `assets/` folder, so the session stays self-contained.
+   */
+  file?: File;
 }
 
 function fileNameFromPath(path: string): string {
@@ -407,6 +412,7 @@ function pickFromBrowserFile(file: File): InsertMediaPick | null {
     path: path ?? URL.createObjectURL(file),
     name: file.name || (kind === "image" ? "image.png" : "video.mp4"),
     kind,
+    file,
   };
 }
 
@@ -460,44 +466,6 @@ export async function readClipboardFilePaths(): Promise<string[]> {
   } catch {
     return [];
   }
-}
-
-function extensionForImageMime(mime: string, fileName?: string): "png" | "jpg" | "webp" {
-  const lowered = mime.toLowerCase();
-  if (lowered.includes("jpeg") || lowered.includes("jpg")) return "jpg";
-  if (lowered.includes("webp")) return "webp";
-  if (lowered.includes("png")) return "png";
-  if (fileName) {
-    const ext = fileName.slice(fileName.lastIndexOf(".") + 1).toLowerCase();
-    if (ext === "jpg" || ext === "jpeg") return "jpg";
-    if (ext === "webp") return "webp";
-  }
-  return "png";
-}
-
-/** Save a pasted clipboard image blob into app-managed project storage (or blob URL in browser). */
-export async function saveClipboardImage(
-  projectId: string,
-  file: Blob,
-  fileName?: string,
-): Promise<InsertMediaPick | null> {
-  const ext = extensionForImageMime(file.type, fileName);
-  const displayName = fileName && fileName.trim() ? fileName.trim() : `pasted-image.${ext}`;
-  if (isTauriRuntime()) {
-    const buffer = await file.arrayBuffer();
-    const bytes = Array.from(new Uint8Array(buffer));
-    const savedPath = await invoke<string>("save_clipboard_asset", {
-      projectId,
-      extension: ext,
-      bytes,
-    });
-    return { path: savedPath, name: displayName, kind: "image" };
-  }
-  return {
-    path: URL.createObjectURL(file),
-    name: displayName,
-    kind: "image",
-  };
 }
 
 export interface InsertMediaMetadata {

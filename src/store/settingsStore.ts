@@ -4,6 +4,11 @@ import { persist } from "zustand/middleware";
 import { getHealth, type FontInfo, type HealthResponse } from "@/lib/api";
 import { unloadImportedFont } from "@/lib/fonts";
 import { isDesktopRuntime } from "@/lib/projectFile";
+import {
+  DEFAULT_ARABIC_STYLE,
+  DEFAULT_THAI_STYLE,
+} from "@/lib/projectDefaults";
+import type { GlobalConfigSource } from "@/lib/projectConfig";
 import { loadDesktopSecrets, persistDesktopSecrets } from "@/lib/secrets";
 import {
   coerceToRange,
@@ -154,6 +159,11 @@ export interface PromptPreset {
 
 export interface StorageSettings {
   autosaveIntervalMs: number;
+  /**
+   * Retired: sessions always live in the app data folder. The value is still
+   * read so a one-time migration can find legacy auto-saves that were written to
+   * a custom folder; it is no longer editable in Settings.
+   */
   projectFolder: string;
 }
 
@@ -204,12 +214,20 @@ export interface SettingsState extends SettingsData {
   setImportedFonts: (fonts: FontInfo[], fontsDir: string | null) => void;
   removeImportedFont: (key: string) => void;
 
-  createPreset: (name: string) => string;
+  /**
+   * Save the current typography as a new preset. The styles can be passed
+   * explicitly when they come from a session rather than the global defaults.
+   */
+  createPreset: (name: string, styles?: { arabic: ArabicStyle; thai: ThaiStyle }) => string;
   renamePreset: (id: string, name: string) => void;
   deletePreset: (id: string) => void;
   applyPreset: (id: string) => void;
-  /** Overwrite a preset with the current Arabic/Thai typography. */
-  updatePreset: (id: string) => void;
+  /**
+   * Overwrite a preset with the current Arabic/Thai typography. The styles can
+   * be passed explicitly when they come from a session rather than the
+   * global defaults.
+   */
+  updatePreset: (id: string, styles?: { arabic: ArabicStyle; thai: ThaiStyle }) => void;
 
   addPromptPreset: (preset: Omit<PromptPreset, "id">) => string;
   updatePromptPreset: (id: string, patch: Partial<Omit<PromptPreset, "id">>) => void;
@@ -233,28 +251,9 @@ export interface SettingsState extends SettingsData {
 const STORAGE_KEY = "tafseer.settings.v1";
 const SETTINGS_FORMAT = "tafseer-settings";
 
-const DEFAULT_ARABIC: ArabicStyle = {
-  fontFamily: "Noto Naskh Arabic",
-  fontSize: 64,
-  color: "#dcb46e",
-  outlineWidth: 2,
-  outlineColor: "#0b0c0d",
-  boxOpacity: 0,
-  lineHeightPad: 1.35,
-  bold: false,
-  verticalOffset: 0,
-};
+const DEFAULT_ARABIC: ArabicStyle = { ...DEFAULT_ARABIC_STYLE };
 
-const DEFAULT_THAI: ThaiStyle = {
-  fontFamily: "Leelawadee UI",
-  fontSize: 44,
-  color: "#f4f4f1",
-  outlineWidth: 3,
-  outlineColor: "#0b0c0d",
-  boxOpacity: 0.15,
-  bold: false,
-  verticalOffset: 0,
-};
+const DEFAULT_THAI: ThaiStyle = { ...DEFAULT_THAI_STYLE };
 
 function preset(id: string, name: string, arabic: ArabicStyle, thai: ThaiStyle): StylePreset {
   return { id, name, arabic, thai };
@@ -761,11 +760,13 @@ export const useSettingsStore = create<SettingsState>()(
         }));
       },
 
-      createPreset: (name) => {
+      createPreset: (name, styles) => {
         const id = crypto.randomUUID();
-        const { arabic, thai, presets } = get();
+        const current = get();
+        const arabic = styles?.arabic ?? current.arabic;
+        const thai = styles?.thai ?? current.thai;
         set({
-          presets: [...presets, { id, name: name.trim() || "Untitled preset", arabic, thai }],
+          presets: [...current.presets, { id, name: name.trim() || "Untitled preset", arabic, thai }],
           activePresetId: id,
         });
         return id;
@@ -791,14 +792,14 @@ export const useSettingsStore = create<SettingsState>()(
             activePresetId: id,
           };
         }),
-      updatePreset: (id) =>
+      updatePreset: (id, styles) =>
         set((state) => {
           if (!state.presets.some((item) => item.id === id)) return {};
+          const arabic = styles?.arabic ?? state.arabic;
+          const thai = styles?.thai ?? state.thai;
           return {
             presets: state.presets.map((item) =>
-              item.id === id
-                ? { ...item, arabic: { ...state.arabic }, thai: { ...state.thai } }
-                : item,
+              item.id === id ? { ...item, arabic: { ...arabic }, thai: { ...thai } } : item,
             ),
             activePresetId: id,
           };
@@ -968,6 +969,25 @@ export const useSettingsStore = create<SettingsState>()(
     },
   ),
 );
+
+/**
+ * The global editorial settings, in the shape a new session captures. Read at
+ * the moment a session is created; afterwards the session keeps its own copy.
+ */
+export function globalConfigSource(): GlobalConfigSource {
+  const state = useSettingsStore.getState();
+  return {
+    arabic: { ...state.arabic },
+    thai: { ...state.thai },
+    cutBufferSeconds: state.editor.cutBufferSeconds,
+    autoPad: state.editor.autoPad,
+    maxCharsPerLine: state.editor.maxCharsPerLine,
+    subtitleMaxLines: state.editor.subtitleMaxLines,
+    language: state.editor.language,
+    glossary: state.glossary.map((entry) => ({ ...entry })),
+    stylePresetId: state.activePresetId,
+  };
+}
 
 /** Unseal DPAPI-backed desktop API keys on startup without clobbering edits. */
 export async function hydrateDesktopSettingsSecrets(): Promise<void> {

@@ -73,6 +73,12 @@ export interface ProjectClip {
   speechEnd: number;
   approved: boolean;
   createdAt: number;
+  /**
+   * The clip was saved before the speech bounds were stored separately, so its
+   * bounds are the padded ones. Re-padding it would shrink it twice, so the
+   * cut buffer leaves it alone (audit B11).
+   */
+  legacyBounds?: boolean;
 }
 
 export interface SubtitleCue {
@@ -138,6 +144,96 @@ export interface ProjectExportSettings {
   outputDir: string | null;
 }
 
+/**
+ * The editorial settings a session was created with, snapshotted so the
+ * session keeps its own look and rules no matter what the global defaults do
+ * afterwards. Absent in projects saved before this field existed: those
+ * sessions fall back to the global defaults.
+ */
+export interface ProjectConfig {
+  /** Arabic (Qur'anic) subtitle typography. */
+  arabic: ProjectStyle & { lineHeightPad: number };
+  /** Thai subtitle typography. */
+  thai: ProjectStyle;
+  /** Seconds of headroom kept before and after detected speech. */
+  cutBufferSeconds: number;
+  /** Whether the cut buffer padding is applied at all. */
+  autoPad: boolean;
+  /** Characters per subtitle line. */
+  maxCharsPerLine: number;
+  /** Physical lines per subtitle cue. */
+  subtitleMaxLines: 1 | 2;
+  /** Language the transcript and clip finding run in. */
+  language: string;
+  /**
+   * The spelling rules this session uses. Snapshotted from the global
+   * dictionary at creation and editable per session, so a re-transcribe
+   * applies the same rules the session was made with.
+   */
+  glossary: Array<{ id: string; find: string; replace: string; enabled: boolean }>;
+  /**
+   * The style preset this session was last given, for provenance only. The
+   * preset may be deleted later; the session keeps the style values.
+   */
+  stylePresetId?: string | null;
+  /**
+   * The editor chose the aspect ratio by hand, so the app must not overwrite
+   * it by matching the lecture's own dimensions.
+   */
+  resolutionLocked?: boolean;
+}
+
+export interface ProjectStyle {
+  fontFamily: string;
+  fontSize: number;
+  color: string;
+  outlineWidth: number;
+  outlineColor: string;
+  boxOpacity: number;
+  bold: boolean;
+  /** Vertical move from the default anchor, in export-frame pixels. */
+  verticalOffset: number;
+  /** Multiplier that keeps Arabic diacritics from clipping. */
+  lineHeightPad?: number;
+}
+
+/**
+ * Where the editor was in one clip.
+ *
+ * Purely a convenience: it restores the playhead and the selected line when
+ * the session is reopened. It is written on the next real save, so moving the
+ * playhead never marks the session as edited.
+ */
+export interface ClipView {
+  /** Playhead position in the clip, in seconds. */
+  playhead?: number;
+  /** The subtitle line that was selected. */
+  activeCueId?: string | null;
+}
+
+/** What happened to one clip in the last render attempt. */
+export interface RenderRecord {
+  status: "done" | "error";
+  renderedAt: number;
+  outputPath: string | null;
+  srtPath: string | null;
+  /** The encoder that produced the file, for diagnostics only. */
+  encoder: string | null;
+  detail: string | null;
+}
+
+/**
+ * What produced this session. Informational only: it records what ran, never
+ * what should run. A re-run uses the current engine by design.
+ */
+export interface ProjectProvenance {
+  transcription?: { mode: string; model: string | null };
+  analysis?: { mode: string; model: string | null };
+  decisionSlot?: { model: string | null; format: string | null };
+  stylePresetId?: string | null;
+  promptPresetId?: string | null;
+}
+
 export interface ProjectData {
   /** `.tafseer` schema version for forward/backward compatibility. */
   schemaVersion: 1;
@@ -194,6 +290,23 @@ export interface ProjectData {
    * the sidebar's Today/Yesterday groups reflect actual work.
    */
   lastActivityAt: number;
+  /**
+   * The session's own editorial settings, snapshotted at creation. Absent in
+   * older saves, which then follow the global defaults.
+   */
+  config?: ProjectConfig;
+  /**
+   * What produced this session: the transcription and analysis engines that
+   * ran, and the presets in use. Informational only.
+   */
+  provenance?: ProjectProvenance;
+  /**
+   * The last render of each clip, keyed by clip id. Kept in the gate so the
+   * export screen can show what was produced and where.
+   */
+  renders?: Record<string, RenderRecord>;
+  /** Where the editor was in each clip, keyed by clip id. */
+  view?: Record<string, ClipView>;
 }
 
 export interface RecentProject {

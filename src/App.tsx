@@ -9,6 +9,7 @@ import { StageConfig } from "@/components/config/StageConfig";
 import { SessionLanding } from "@/components/SessionLanding";
 import { SessionsSidebar } from "@/components/SessionsSidebar";
 import { SourceMissingBanner } from "@/components/SourceMissingBanner";
+import { TranscriptMissingBanner } from "@/components/TranscriptMissingBanner";
 import { StartupGate } from "@/components/StartupGate";
 import { StepperHeader } from "@/components/StepperHeader";
 import { TitleBar } from "@/components/TitleBar";
@@ -183,6 +184,7 @@ export default function App() {
           <div className="flex min-w-0 flex-1 flex-col">
             <StepperHeader />
             <SourceMissingBanner />
+            <TranscriptMissingBanner />
             <main className="min-h-0 flex-1 overflow-hidden">
               {project ? (
                 <>

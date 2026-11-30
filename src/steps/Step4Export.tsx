@@ -41,6 +41,8 @@ import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   TEMPLATE_TOKEN_HINTS,
+  normalizeOutputDir,
+  unknownTemplateTokens,
   defaultOutputDirectory,
   fileStem,
   resolveClipFileName,
@@ -69,6 +71,8 @@ import { resolveAssStyles, stylesOverlap } from "@/lib/subtitleStyles";
 import { useProjectStore } from "@/store/projectStore";
 import { IDLE_RENDER_JOB, useRenderStore, type ClipStatus } from "@/store/renderStore";
 import { useSettingsStore } from "@/store/settingsStore";
+import { useSessionConfig } from "@/store/sessionConfig";
+import { resolveInsertPath } from "@/lib/sessionAssets";
 
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                     */
@@ -101,8 +105,11 @@ export function Step4Export() {
 
   const sidecar = useSettingsStore((state) => state.sidecar);
   const refreshHealth = useSettingsStore((state) => state.refreshHealth);
-  const arabicSettings = useSettingsStore((state) => state.arabic);
-  const thaiSettings = useSettingsStore((state) => state.thai);
+  // The session's own styles: the export preview matches what will be burned
+  // in, and both follow the session rather than the global defaults.
+  const sessionConfig = useSessionConfig();
+  const arabicSettings = sessionConfig.arabic;
+  const thaiSettings = sessionConfig.thai;
 
   /** Vendor-neutral acceleration state; hardware names stay in diagnostics. */
   const acceleration = describeAcceleration(sidecar.health);
@@ -144,6 +151,9 @@ export function Step4Export() {
   const outputDir = exportSettings?.outputDir ?? null;
 
   /* ------------------------------ styles ------------------------------ */
+  // The preview uses the same fields the renderer burns in, including the
+  // outline colour and the box opacity, so what the editor sees is what the
+  // exported video shows.
   const styles = useMemo(
     () =>
       resolveAssStyles(
@@ -153,6 +163,8 @@ export function Step4Export() {
           size: arabicSettings.fontSize,
           primaryColor: arabicSettings.color,
           outline: arabicSettings.outlineWidth,
+          outlineColor: arabicSettings.outlineColor,
+          boxOpacity: arabicSettings.boxOpacity,
           bold: arabicSettings.bold,
           lineHeightPad: arabicSettings.lineHeightPad,
           verticalOffset: arabicSettings.verticalOffset,
@@ -162,6 +174,8 @@ export function Step4Export() {
           size: thaiSettings.fontSize,
           primaryColor: thaiSettings.color,
           outline: thaiSettings.outlineWidth,
+          outlineColor: thaiSettings.outlineColor,
+          boxOpacity: thaiSettings.boxOpacity,
           bold: thaiSettings.bold,
           lineHeightPad: 1.2,
           verticalOffset: thaiSettings.verticalOffset,
@@ -174,7 +188,15 @@ export function Step4Export() {
 
   /* --------------------------- file names ----------------------------- */
   const sourcePath = project?.sourcePath ?? null;
-  const lectureName = sourcePath ? fileStem(sourcePath) : (project?.name ?? "lecture");
+  // The renderer resolves `{LectureName}` from the source path, and from the
+  // transcript's own source when the session has no path of its own. The
+  // session's file name is that same file, so the preview matches the names
+  // the export actually writes.
+  const lectureName = sourcePath
+    ? fileStem(sourcePath)
+    : project?.sourceFileName
+      ? fileStem(project.sourceFileName)
+      : (project?.name ?? "lecture");
 
   const plannedNames = useMemo(() => {
     const used = new Set<string>();
@@ -192,7 +214,22 @@ export function Step4Export() {
     );
   }, [approvedClips, template, lectureName, resolution]);
 
-  const resolvedOutputDir = outputDir?.trim() || defaultOutputDirectory(sourcePath);
+  const [outputDirDraft, setOutputDirDraft] = useState(outputDir ?? "");
+  useEffect(() => {
+    setOutputDirDraft(outputDir ?? "");
+  }, [outputDir, project?.id]);
+
+  const commitOutputDirDraft = () => {
+    const normalized = normalizeOutputDir(outputDirDraft);
+    setOutputDirDraft(normalized ?? "");
+    if (normalized !== outputDir) {
+      updateExportSettings({ outputDir: normalized });
+    }
+  };
+
+  const resolvedOutputDir = outputDirDraft.trim() || defaultOutputDirectory(sourcePath);
+  /** Placeholders the renderer does not know, written into the name as typed. */
+  const templateTokens = useMemo(() => unknownTemplateTokens(template), [template]);
   /** Sidecar-truth folder from the SSE `start`/`done` frames, when known. */
   const sidecarOutputDir = job.outputDir?.trim() ? job.outputDir : null;
 
@@ -209,7 +246,16 @@ export function Step4Export() {
 
   const chooseOutputFolder = async () => {
     const folder = await openDirectory("Choose the output folder");
-    if (folder) updateExportSettings({ outputDir: folder });
+    if (folder) {
+      const normalized = normalizeOutputDir(folder);
+      setOutputDirDraft(normalized ?? "");
+      updateExportSettings({ outputDir: normalized });
+    }
+  };
+
+  const handleStartRender = () => {
+    commitOutputDirDraft();
+    void startRender();
   };
 
   const openOutputFolder = async () => {
@@ -242,6 +288,8 @@ export function Step4Export() {
     const paths = new Set<string>();
     for (const clip of approvedClips) {
       for (const ins of project.inserts[clip.id] ?? []) {
+        // A relative path belongs to the session folder and is probed there,
+        // so a missing asset is reported for owned media too.
         if (ins.path && !/^(https?:|data:|blob:)/i.test(ins.path)) {
           paths.add(ins.path);
         }
@@ -255,7 +303,9 @@ export function Step4Export() {
     void (async () => {
       const missing: string[] = [];
       for (const path of paths) {
-        const src = toMediaSrc(path);
+        const absolute = await resolveInsertPath(project.id, path);
+        if (!absolute) continue;
+        const src = toMediaSrc(absolute);
         if (!src) continue;
         const probe = await probeMediaSrc(src);
         if (!probe.ok && probe.status !== null) {
@@ -267,7 +317,7 @@ export function Step4Export() {
     return () => {
       cancelled = true;
     };
-  }, [approvedClips, project?.inserts]);
+  }, [approvedClips, project?.inserts, project?.id]);
 
   /* ------------------------------ guards ------------------------------ */
   if (!project) {
@@ -409,9 +459,16 @@ export function Step4Export() {
             <ul className="space-y-2">
               {approvedClips.map((clip: ProjectClip, index) => {
                 const state = job.clips.find((item) => item.index === index);
-                const status: ClipStatus = state?.status ?? "queued";
-                const name = state?.outputPath
-                  ? state.outputPath.split(/[\\/]/).pop() ?? state.outputPath
+                // The live job is gone after a restart, so the stored history
+                // from the session's gate is shown instead.
+                const stored = project.renders?.[clip.id] ?? null;
+                const status: ClipStatus = state?.status ?? (stored ? stored.status : "queued");
+                const outputPath = state?.outputPath ?? stored?.outputPath ?? null;
+                const srtPath = state?.srtPath ?? stored?.srtPath ?? null;
+                const encoder = state?.encoder ?? stored?.encoder ?? null;
+                const detail = state?.detail ?? stored?.detail ?? null;
+                const name = outputPath
+                  ? outputPath.split(/[\\/]/).pop() ?? outputPath
                   : (plannedNames[index] ?? "");
                 const cues = (project.subtitles[clip.id] ?? []).filter(
                   (cue) => cue.arabic || cue.thai,
@@ -462,13 +519,13 @@ export function Step4Export() {
                             <Crop className="size-3" />
                             {framingApplies ? framingLabel : "—"}
                           </span>
-                          {state?.srtPath ? (
+                          {srtPath ? (
                             <span className="flex items-center gap-1">
                               <Subtitles className="size-3" />
                               .SRT
                             </span>
                           ) : null}
-                          {state?.encoder ? <span>{encoderLabel(state.encoder)}</span> : null}
+                          {encoder ? <span>{encoderLabel(encoder)}</span> : null}
                         </div>
 
                         {status === "rendering" ? (
@@ -489,15 +546,15 @@ export function Step4Export() {
                           </div>
                         ) : null}
 
-                        {status === "done" && state?.outputPath ? (
+                        {status === "done" && outputPath ? (
                           <p className="mt-1.5 break-all font-mono text-[10px] text-muted-foreground/80">
-                            {state.outputPath}
+                            {outputPath}
                           </p>
                         ) : null}
 
-                        {status === "error" && state?.detail ? (
+                        {status === "error" && detail ? (
                           <p className="mt-1.5 text-[10px] leading-relaxed text-destructive">
-                            {state.detail}
+                            {detail}
                           </p>
                         ) : null}
                       </div>
@@ -607,6 +664,19 @@ export function Step4Export() {
                   </Button>
                 ))}
               </div>
+              {templateTokens.length > 0 ? (
+                <p className="text-[11px] leading-relaxed text-status-warning">
+                  Unknown placeholder
+                  {templateTokens.length === 1 ? "" : "s"}{" "}
+                  <span className="font-mono">{templateTokens.join(", ")}</span> —{" "}
+                  {templateTokens.length === 1 ? "it is" : "they are"} written into the file name
+                  as typed. Supported:{" "}
+                  <span className="font-mono">
+                    {TEMPLATE_TOKEN_HINTS.map((hint) => hint.token).join(" ")}
+                  </span>
+                  .
+                </p>
+              ) : null}
 
               <div className="mt-2 space-y-1 rounded-md border border-border bg-background/40 px-2.5 py-2">
                 <p className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground">
@@ -636,10 +706,14 @@ export function Step4Export() {
               <div className="flex items-center gap-2">
                 <Input
                   id="output-dir"
-                  value={outputDir ?? ""}
-                  onChange={(event) =>
-                    updateExportSettings({ outputDir: event.target.value || null })
-                  }
+                  value={outputDirDraft}
+                  onChange={(event) => setOutputDirDraft(event.target.value)}
+                  onBlur={commitOutputDirDraft}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.currentTarget.blur();
+                    }
+                  }}
                   placeholder={resolvedOutputDir || L("Choose a folder")}
                   spellCheck={false}
                   className="font-mono text-xs"
@@ -654,7 +728,7 @@ export function Step4Export() {
                 </Button>
               </div>
               <p className="text-xs leading-relaxed text-muted-foreground">
-                {outputDir?.trim()
+                {outputDirDraft.trim()
                   ? "Files are written to this folder."
                   : subtitleOnly
                     ? L("Empty — files go to the exports folder next to the clip.")
@@ -743,7 +817,7 @@ export function Step4Export() {
                 {L("Cancel render")}
               </Button>
             ) : (
-              <Button className="w-full gap-2" onClick={startRender}>
+              <Button className="w-full gap-2" onClick={handleStartRender}>
                 <Play className="size-4" />
                 Render {approvedClips.length} clip{approvedClips.length === 1 ? "" : "s"}
               </Button>
@@ -833,7 +907,7 @@ export function Step4Export() {
             {L("Back to subtitles")}
           </Button>
           {job.status === "done" ? (
-            <Button variant="secondary" size="sm" className="gap-1.5" onClick={startRender}>
+            <Button variant="secondary" size="sm" className="gap-1.5" onClick={handleStartRender}>
               <RotateCw className="size-3.5" />
               {L("Render again")}
             </Button>

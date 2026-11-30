@@ -74,6 +74,7 @@ import { useAiActivityStore } from "@/store/aiActivityStore";
 import { useJobStore, useTaskJob } from "@/store/jobStore";
 import { useProjectStore } from "@/store/projectStore";
 import { useSettingsStore } from "@/store/settingsStore";
+import { useSessionConfig } from "@/store/sessionConfig";
 import { useUiStore } from "@/store/uiStore";
 
 type DiscoveryMode = "initial" | "reroll" | "replace";
@@ -276,6 +277,9 @@ export function Step2Discovery() {
 
   const editor = useSettingsStore((state) => state.editor);
   const updateEditor = useSettingsStore((state) => state.updateEditor);
+  // The session's own cut buffer; the global default only seeds new sessions.
+  const sessionConfig = useSessionConfig();
+  const updateProjectConfig = useProjectStore((state) => state.updateProjectConfig);
   const aiEntries = useAiActivityStore((state) => state.entries);
   const activeDiscovery =
     aiEntries.find((entry) => entry.task === "clip-finding" && entry.status === "running") ??
@@ -297,7 +301,7 @@ export function Step2Discovery() {
   const [refinement, setRefinement] = useState("");
   const [importOpen, setImportOpen] = useState(false);
   const [replaceConfirmOpen, setReplaceConfirmOpen] = useState(false);
-  const [bufferDraft, setBufferDraft] = useState(editor.cutBufferSeconds);
+  const [bufferDraft, setBufferDraft] = useState(sessionConfig.cutBufferSeconds);
   const [buttonStepDraft, setButtonStepDraft] = useState(String(editor.edgeButtonStepSeconds));
   const [keyStepDraft, setKeyStepDraft] = useState(String(editor.edgeKeyStepSeconds));
   const [playhead, setPlayhead] = useState(0);
@@ -340,8 +344,8 @@ export function Step2Discovery() {
   }, [project?.id]);
 
   useEffect(() => {
-    setBufferDraft(editor.cutBufferSeconds);
-  }, [editor.cutBufferSeconds]);
+    setBufferDraft(sessionConfig.cutBufferSeconds);
+  }, [sessionConfig.cutBufferSeconds]);
 
   useEffect(() => {
     setButtonStepDraft(String(editor.edgeButtonStepSeconds));
@@ -370,17 +374,38 @@ export function Step2Discovery() {
     setShuttleRate(1);
   }, [selectedId]);
 
-  // Re-apply the cut buffer whenever the editor default changes, so trimming
-  // stays reversible: the raw speech bounds are never overwritten.
+  /**
+   * Re-apply the cut buffer when the session's buffer changes, so trimming
+   * stays reversible: the raw speech bounds are never overwritten.
+   *
+   * It deliberately does nothing when a session is opened. The buffer belongs
+   * to the session, so opening a lecture can never re-cut it (audit B2), and a
+   * session saved before the settings snapshot keeps the cuts it was made
+   * with instead of being silently re-cut by the current global default.
+   */
+  const appliedBufferRef = useRef<{ id: string; buffer: number; autoPad: boolean } | null>(
+    null,
+  );
   useEffect(() => {
     const current = useProjectStore.getState().project;
-    if (!current || current.clips.length === 0) return;
-    const context = {
-      duration: current.duration,
-      buffer: editor.cutBufferSeconds,
-      autoPad: editor.autoPad,
-    };
+    if (!current) {
+      appliedBufferRef.current = null;
+      return;
+    }
+    const previous = appliedBufferRef.current;
+    const buffer = sessionConfig.cutBufferSeconds;
+    const autoPad = sessionConfig.autoPad;
+    appliedBufferRef.current = { id: current.id, buffer, autoPad };
+    // A different session, or the first look at this one: nothing to re-apply.
+    if (!previous || previous.id !== current.id) return;
+    if (previous.buffer === buffer && previous.autoPad === autoPad) return;
+    if (current.clips.length === 0) return;
+
+    const context = { duration: current.duration, buffer, autoPad };
     const next = current.clips.map((clip) => {
+      // A clip saved before the speech bounds were kept separately has the
+      // padded bounds in both places; padding it again would shrink it twice.
+      if (clip.legacyBounds) return clip;
       const range = applyCutBuffer(clip.speechStart, clip.speechEnd, context);
       if (
         Math.abs(range.start - clip.start) < 0.0005 &&
@@ -393,7 +418,7 @@ export function Step2Discovery() {
     if (next.some((clip, index) => clip !== current.clips[index])) {
       useProjectStore.getState().setClips(next);
     }
-  }, [editor.cutBufferSeconds, editor.autoPad, project?.id]);
+  }, [sessionConfig.cutBufferSeconds, sessionConfig.autoPad, project?.id]);
 
   const runDiscovery = useCallback(async (mode: DiscoveryMode, note: string) => {
     const current = useProjectStore.getState().project;
@@ -447,7 +472,7 @@ export function Step2Discovery() {
               session_guide: current.sessionGuide.trim() || undefined,
               refinement_note: note.trim(),
               excluded_ranges: replaceAll ? [] : approvedRanges,
-              language: settings.editor.language || "th",
+              language: sessionConfig.language || "th",
               provider: buildProviderFor(settings),
               // A re-roll keeps approved clips out of the next search and feeds
               // the kept/passed clips back as feedback.
@@ -484,6 +509,13 @@ export function Step2Discovery() {
             kind: "discovery" as const,
             proposals,
             replaceAll,
+            // Which engine produced these proposals, kept for provenance.
+            provenance: {
+              analysis: {
+                mode: settings.analysisMode === "local" ? "local" : "cloud",
+                model: result.model || null,
+              },
+            },
           };
         } catch (caught) {
           useAiActivityStore
@@ -1237,8 +1269,8 @@ export function Step2Discovery() {
                       </span>
                     </div>
                     <Switch
-                      checked={editor.autoPad}
-                      onCheckedChange={(checked) => updateEditor({ autoPad: checked })}
+                      checked={sessionConfig.autoPad}
+                      onCheckedChange={(checked) => updateProjectConfig({ autoPad: checked })}
                       aria-label={L("Auto-pad cut buffer")}
                     />
                   </div>
@@ -1252,10 +1284,10 @@ export function Step2Discovery() {
                       onValueCommit={(values) => {
                         const value = values[0];
                         if (typeof value === "number") {
-                          updateEditor({ cutBufferSeconds: value });
+                          updateProjectConfig({ cutBufferSeconds: value });
                         }
                       }}
-                      disabled={!editor.autoPad}
+                      disabled={!sessionConfig.autoPad}
                       aria-label="Cut buffer in seconds"
                     />
                     <span className="w-12 shrink-0 text-right text-xs tabular-nums text-foreground/90">

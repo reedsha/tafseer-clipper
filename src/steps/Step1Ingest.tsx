@@ -80,6 +80,7 @@ import {
 import { useAiActivityStore } from "@/store/aiActivityStore";
 import { useJobStore, useTaskJob } from "@/store/jobStore";
 import { useProjectStore } from "@/store/projectStore";
+import { useSessionConfig } from "@/store/sessionConfig";
 import { useSettingsStore, type EngineMode } from "@/store/settingsStore";
 import { useUiStore } from "@/store/uiStore";
 
@@ -131,6 +132,8 @@ export function Step1Ingest() {
 
   const busyRef = useRef(false);
   const manualResolutionProjectIdRef = useRef<string | null>(null);
+  // The session's own settings, including the glossary captured at creation.
+  const sessionConfig = useSessionConfig();
 
   useEffect(() => {
     busyRef.current = busy;
@@ -149,6 +152,15 @@ export function Step1Ingest() {
     () => manualResolutionProjectIdRef.current !== useProjectStore.getState().project?.id,
     [],
   );
+
+  /**
+   * The editor picked the aspect ratio by hand for this session. The lock
+   * lives in the session, so it survives closing and reopening the lecture.
+   */
+  const lockResolution = useCallback(() => {
+    manualResolutionProjectIdRef.current = useProjectStore.getState().project?.id ?? null;
+    useProjectStore.getState().updateProjectConfig({ resolutionLocked: true });
+  }, []);
 
   const requestModeChange = useCallback(
     (nextMode: ProjectMode) => {
@@ -227,10 +239,13 @@ export function Step1Ingest() {
         name,
         sourceWidth: null,
         sourceHeight: null,
+        // The size and duration belong to the old lecture; keeping them would
+        // misreport the new one (audit B13).
+        sourceSize: null,
+        duration: null,
         audioPath: null,
         transcriptId: null,
         transcript: null,
-        duration: null,
         clips: [],
         selectedClipId: null,
         // A new lecture must not inherit cue tracks keyed by the old clip ids.
@@ -325,7 +340,7 @@ export function Step1Ingest() {
       const brief = buildAiBrief({
         projectName: project.name,
         basePrompt: project.basePrompt,
-        language: useSettingsStore.getState().editor.language || "th",
+        language: sessionConfig.language || "th",
         sessionGuide: project.sessionGuide,
         segments: project.transcript.segments,
       });
@@ -435,8 +450,10 @@ export function Step1Ingest() {
     }
 
     const route = aiRouteFor(settings, "transcription");
+    // The session's own spelling rules: a re-transcribe applies the same
+    // glossary the session was created with, not whatever is set now.
     const glossary = Object.fromEntries(
-      settings.glossary
+      sessionConfig.glossary
         .filter((entry) => entry.enabled && entry.find.trim())
         .map((entry) => [entry.find, entry.replace]),
     );
@@ -462,7 +479,7 @@ export function Step1Ingest() {
             {
               file_path: sourcePath,
               use_local_whisper: settings.transcriptionMode === "local",
-              language: settings.editor.language || null,
+              language: sessionConfig.language || null,
               glossary,
               model: settings.transcriptionMode === "local" ? settings.whisper.model : null,
               compute_type:
@@ -475,7 +492,7 @@ export function Step1Ingest() {
                       base_url: sttConnection.baseUrl,
                       api_key: sttConnection.apiKey || null,
                       model: settings.cloudStt.model || "whisper-1",
-                      language: settings.editor.language || null,
+                      language: sessionConfig.language || null,
                     }
                   : null,
               analysis_provider: buildProviderFor(settings),
@@ -512,6 +529,16 @@ export function Step1Ingest() {
             transcript,
             duration: result.duration,
             audioPath: result.audio_path,
+            // Which engine produced this transcript, kept for provenance.
+            provenance: {
+              transcription: {
+                mode: settings.transcriptionMode === "local" ? "local" : "cloud",
+                model:
+                  settings.transcriptionMode === "local"
+                    ? settings.whisper.model
+                    : (settings.cloudStt.model || settings.cloud.model || null),
+              },
+            },
           };
         } catch (caught) {
           useAiActivityStore
@@ -568,7 +595,6 @@ export function Step1Ingest() {
         health: state.sidecar.health,
         sidecarStatus: state.sidecar.status,
         sidecarError: state.sidecar.error,
-        projectFolder: state.storage.projectFolder,
         lastAutosaveError: useProjectStore.getState().lastAutosaveError,
       });
       const copied = await copyText(bundle);
@@ -1131,7 +1157,7 @@ export function Step1Ingest() {
                         { value: "1920x1080", label: L("16:9 Widescreen"), hint: "1920 × 1080" },
                       ]}
                       onChange={(value) => {
-                        manualResolutionProjectIdRef.current = project?.id ?? null;
+                        lockResolution();
                         applyExportDefaults({ resolution: value });
                       }}
                     />
