@@ -138,6 +138,59 @@ export interface ProjectExportSettings {
   outputDir: string | null;
 }
 
+/**
+ * The editorial settings a session was created with, snapshotted so the
+ * session keeps its own look and rules no matter what the global defaults do
+ * afterwards. Absent in projects saved before this field existed: those
+ * sessions fall back to the global defaults.
+ */
+export interface ProjectConfig {
+  /** Arabic (Qur'anic) subtitle typography. */
+  arabic: ProjectStyle & { lineHeightPad: number };
+  /** Thai subtitle typography. */
+  thai: ProjectStyle;
+  /** Seconds of headroom kept before and after detected speech. */
+  cutBufferSeconds: number;
+  /** Whether the cut buffer padding is applied at all. */
+  autoPad: boolean;
+  /** Characters per subtitle line. */
+  maxCharsPerLine: number;
+  /** Physical lines per subtitle cue. */
+  subtitleMaxLines: 1 | 2;
+  /** Language the transcript and clip finding run in. */
+  language: string;
+  /**
+   * The spelling rules this session uses. Snapshotted from the global
+   * dictionary at creation and editable per session, so a re-transcribe
+   * applies the same rules the session was made with.
+   */
+  glossary: Array<{ id: string; find: string; replace: string; enabled: boolean }>;
+  /**
+   * The style preset this session was last given, for provenance only. The
+   * preset may be deleted later; the session keeps the style values.
+   */
+  stylePresetId?: string | null;
+  /**
+   * The editor chose the aspect ratio by hand, so the app must not overwrite
+   * it by matching the lecture's own dimensions.
+   */
+  resolutionLocked?: boolean;
+}
+
+export interface ProjectStyle {
+  fontFamily: string;
+  fontSize: number;
+  color: string;
+  outlineWidth: number;
+  outlineColor: string;
+  boxOpacity: number;
+  bold: boolean;
+  /** Vertical move from the default anchor, in export-frame pixels. */
+  verticalOffset: number;
+  /** Multiplier that keeps Arabic diacritics from clipping. */
+  lineHeightPad?: number;
+}
+
 export interface ProjectData {
   /** `.tafseer` schema version for forward/backward compatibility. */
   schemaVersion: 1;
@@ -194,6 +247,11 @@ export interface ProjectData {
    * the sidebar's Today/Yesterday groups reflect actual work.
    */
   lastActivityAt: number;
+  /**
+   * The session's own editorial settings, snapshotted at creation. Absent in
+   * older saves, which then follow the global defaults.
+   */
+  config?: ProjectConfig;
 }
 
 export interface RecentProject {

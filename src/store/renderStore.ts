@@ -23,6 +23,7 @@ import { buildCuesFromTranscript } from "@/lib/subtitleCues";
 import { assStyleToSpec, resolveAssStyles } from "@/lib/subtitleStyles";
 import { wrapArabicText, wrapSubtitleText } from "@/lib/subtitleWrap";
 import { useProjectStore } from "./projectStore";
+import { resolveSessionConfig } from "@/lib/projectConfig";
 import { useSettingsStore } from "./settingsStore";
 
 export type ClipStatus = "queued" | "rendering" | "done" | "error" | "cancelled";
@@ -172,42 +173,43 @@ export const useRenderStore = create<RenderState>()((set) => ({
       return;
     }
 
-    const settings = useSettingsStore.getState();
+    // The session's own settings decide the burn-in, not the global defaults:
+    // a lecture rendered tomorrow must look like it did when it was edited.
+    const config = resolveSessionConfig(current, useSettingsStore.getState());
     const resolved = resolveAssStyles(
       current.export.resolution,
       {
-        font: settings.arabic.fontFamily,
-        size: settings.arabic.fontSize,
-        primaryColor: settings.arabic.color,
-        outline: settings.arabic.outlineWidth,
-        outlineColor: settings.arabic.outlineColor,
-        boxOpacity: settings.arabic.boxOpacity,
-        bold: settings.arabic.bold,
-        lineHeightPad: settings.arabic.lineHeightPad,
-        verticalOffset: settings.arabic.verticalOffset,
+        font: config.arabic.fontFamily,
+        size: config.arabic.fontSize,
+        primaryColor: config.arabic.color,
+        outline: config.arabic.outlineWidth,
+        outlineColor: config.arabic.outlineColor,
+        boxOpacity: config.arabic.boxOpacity,
+        bold: config.arabic.bold,
+        lineHeightPad: config.arabic.lineHeightPad,
+        verticalOffset: config.arabic.verticalOffset,
       },
       {
-        font: settings.thai.fontFamily,
-        size: settings.thai.fontSize,
-        primaryColor: settings.thai.color,
-        outline: settings.thai.outlineWidth,
-        outlineColor: settings.thai.outlineColor,
-        boxOpacity: settings.thai.boxOpacity,
-        bold: settings.thai.bold,
+        font: config.thai.fontFamily,
+        size: config.thai.fontSize,
+        primaryColor: config.thai.color,
+        outline: config.thai.outlineWidth,
+        outlineColor: config.thai.outlineColor,
+        boxOpacity: config.thai.boxOpacity,
+        bold: config.thai.bold,
         lineHeightPad: 1.2,
-        verticalOffset: settings.thai.verticalOffset,
+        verticalOffset: config.thai.verticalOffset,
       },
     );
 
     let skippedCues = 0;
-    const maxCharsPerLine = settings.editor.maxCharsPerLine;
+    const maxCharsPerLine = config.maxCharsPerLine;
     // Arabic is set at its own size, so its wrap width is the Thai width scaled
     // by the size ratio — the same derivation Step 3 uses for the preview.
     const arabicMaxCharsPerLine = Math.max(
       16,
       Math.round(
-        maxCharsPerLine *
-          (settings.thai.fontSize / Math.max(1, settings.arabic.fontSize)),
+        maxCharsPerLine * (config.thai.fontSize / Math.max(1, config.arabic.fontSize)),
       ),
     );
     const transcriptSegments = current.transcript?.segments ?? [];
@@ -222,7 +224,7 @@ export const useRenderStore = create<RenderState>()((set) => ({
               clipStart: clip.start,
               clipEnd: clip.end,
               maxCharsPerLine,
-              maxLines: settings.editor.subtitleMaxLines,
+              maxLines: config.subtitleMaxLines,
               arabicMaxCharsPerLine,
             })
           : [];

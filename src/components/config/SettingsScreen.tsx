@@ -6,7 +6,7 @@ import { L } from "@/lib/i18n";
  * sidebar, and L("Back to app") closes the screen.
  */
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import NumberFlow from "@number-flow/react";
 import { toast } from "sonner";
 import {
@@ -74,7 +74,7 @@ import { useAppVersion } from "@/lib/appVersion";
 import { buildDiagnostics, copyText } from "@/lib/diagnostics";
 import { formatBytes } from "@/lib/format";
 import { loadImportedFonts } from "@/lib/fonts";
-import { isTauriRuntime, openDirectory, openExternalUrl } from "@/lib/media";
+import { isTauriRuntime, openExternalUrl, openPathInShell } from "@/lib/media";
 import {
   checkForUpdates,
   downloadAndInstall,
@@ -84,6 +84,7 @@ import {
   relaunchApp,
   useUpdaterStatus,
 } from "@/lib/updater";
+import { sessionStoreRoot } from "@/lib/projectStorage";
 import { useProjectStore } from "@/store/projectStore";
 import {
   useSettingsStore,
@@ -112,7 +113,7 @@ function getSectionDescriptions(): Record<SettingsSection, string> {
   return {
   connection: L("One AI connection for clip finding and cloud speech-to-text — cloud or on this computer."),
   gpu: L("Optional hardware acceleration. Everything falls back to the CPU automatically."),
-  storage: L("Auto-save, the project folder and the temporary disk cache."),
+  storage: L("Auto-save and the temporary disk cache."),
   engine: L("Live status of the processing engine, plus a copyable support bundle."),
   language: L("Display language of the app."),
   backup: L("Export or import every setting, or reset to defaults."),
@@ -673,14 +674,17 @@ function StorageSection() {
   const updateStorage = useSettingsStore((state) => state.updateStorage);
   const health = useSettingsStore((state) => state.sidecar.health);
   const lastAutosaveError = useProjectStore((state) => state.lastAutosaveError);
+  const [sessionFolder, setSessionFolder] = useState<string | null>(null);
 
-  const desktopRuntime = isTauriRuntime();
+  useEffect(() => {
+    void sessionStoreRoot().then(setSessionFolder);
+  }, []);
 
   return (
     <>
       <Section
-        title={L("Auto-save & project folder")}
-        description={L("Auto-save writes a .tafseer snapshot after every edit so a lecture can resume at Step 2 or 3.")}
+        title={L("Auto-save")}
+        description={L("Every lecture is saved automatically after each edit, so you can resume at Step 2, 3 or 4.")}
       >
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label={L("Auto-save interval")}>
@@ -702,33 +706,34 @@ function StorageSection() {
               </SelectContent>
             </Select>
           </Field>
-          <Field label={L("Project folder")} hint={L("Used by native save dialogs")}>
-            <div className="flex gap-2">
-              <Input
-                value={storage.projectFolder}
-                onChange={(event) => updateStorage({ projectFolder: event.target.value })}
-                placeholder="Documents\\Tafseer Clipper"
-                aria-label={L("Project folder")}
-                spellCheck={false}
-              />
-              <Button
-                variant="outline"
-                size="sm"
-                className="shrink-0 gap-1.5"
-                disabled={!desktopRuntime}
-                title={desktopRuntime ? undefined : "Available in the installed desktop app"}
-                onClick={() => {
-                  void openDirectory().then((folder) => {
-                    if (folder) updateStorage({ projectFolder: folder });
-                  });
-                }}
-              >
-                <FolderOpen className="size-3.5" />
-                Browse…
-              </Button>
-            </div>
-          </Field>
         </div>
+        <Field
+          label={L("Session folder")}
+          hint={L("Managed by the app. Deleting a lecture keeps it recoverable for 30 days.")}
+        >
+          <div className="flex gap-2">
+            <Input
+              value={sessionFolder ?? L("App data folder")}
+              readOnly
+              aria-label={L("Session folder")}
+              spellCheck={false}
+              className="text-muted-foreground"
+              title={sessionFolder ?? undefined}
+            />
+            <Button
+              variant="outline"
+              size="sm"
+              className="shrink-0 gap-1.5"
+              disabled={!sessionFolder}
+              onClick={() => {
+                if (sessionFolder) void openPathInShell(sessionFolder);
+              }}
+            >
+              <FolderOpen className="size-3.5" />
+              {L("Open folder")}
+            </Button>
+          </div>
+        </Field>
 
         {lastAutosaveError ? (
           <div className="flex items-start gap-2 rounded-md border border-status-warning/30 bg-status-warning/10 px-2.5 py-2 text-[11px] leading-relaxed text-status-warning">
@@ -796,7 +801,6 @@ function EngineSection() {
   const sidecar = useSettingsStore((state) => state.sidecar);
   const refreshHealth = useSettingsStore((state) => state.refreshHealth);
   const lastAutosaveError = useProjectStore((state) => state.lastAutosaveError);
-  const storage = useSettingsStore((state) => state.storage);
 
   const [diagnosticsBusy, setDiagnosticsBusy] = useState(false);
   const health = sidecar.health;
@@ -812,7 +816,6 @@ function EngineSection() {
         health,
         sidecarStatus: sidecar.status,
         sidecarError: sidecar.error,
-        projectFolder: storage.projectFolder,
         lastAutosaveError,
       });
       const copied = await copyText(bundle);

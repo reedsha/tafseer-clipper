@@ -69,6 +69,7 @@ import { resolveAssStyles, stylesOverlap } from "@/lib/subtitleStyles";
 import { useProjectStore } from "@/store/projectStore";
 import { IDLE_RENDER_JOB, useRenderStore, type ClipStatus } from "@/store/renderStore";
 import { useSettingsStore } from "@/store/settingsStore";
+import { useSessionConfig } from "@/store/sessionConfig";
 
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                     */
@@ -101,8 +102,11 @@ export function Step4Export() {
 
   const sidecar = useSettingsStore((state) => state.sidecar);
   const refreshHealth = useSettingsStore((state) => state.refreshHealth);
-  const arabicSettings = useSettingsStore((state) => state.arabic);
-  const thaiSettings = useSettingsStore((state) => state.thai);
+  // The session's own styles: the export preview matches what will be burned
+  // in, and both follow the session rather than the global defaults.
+  const sessionConfig = useSessionConfig();
+  const arabicSettings = sessionConfig.arabic;
+  const thaiSettings = sessionConfig.thai;
 
   /** Vendor-neutral acceleration state; hardware names stay in diagnostics. */
   const acceleration = describeAcceleration(sidecar.health);

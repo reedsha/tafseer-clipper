@@ -10,8 +10,8 @@
 mod acceleration;
 mod job_object;
 mod secrets;
+mod session_store;
 
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -62,6 +62,9 @@ struct SidecarState {
     /// Number of tasks the renderer reports as running; drives the close dialog
     /// and the tray tooltip.
     running_jobs: AtomicUsize,
+    /// Number of session saves the renderer reports as in flight; a close
+    /// request waits for them the same way it waits for running tasks.
+    pending_saves: AtomicUsize,
 }
 
 /// Writable, user-scoped directories handed to `backend.exe` through the
@@ -287,15 +290,25 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
-/// Tray "Stop tasks & quit": reuse the same close dialog when work is running
-/// so the user makes the same explicit choice, otherwise quit immediately.
+/// Running task count and in-flight save count, as last reported by the renderer.
+fn pending_counts(app: &tauri::AppHandle) -> (usize, usize) {
+    app.try_state::<SidecarState>()
+        .map(|state| {
+            (
+                state.running_jobs.load(Ordering::SeqCst),
+                state.pending_saves.load(Ordering::SeqCst),
+            )
+        })
+        .unwrap_or((0, 0))
+}
+
+/// Tray "Stop tasks & quit": reuse the same close dialog when work is running or
+/// saves are pending so the user makes the same explicit choice, otherwise quit
+/// immediately.
 fn request_quit(app: &tauri::AppHandle) {
-    let jobs = app
-        .try_state::<SidecarState>()
-        .map(|state| state.running_jobs.load(Ordering::SeqCst))
-        .unwrap_or(0);
+    let (jobs, saves) = pending_counts(app);
     show_main_window(app);
-    if jobs > 0 {
+    if jobs > 0 || saves > 0 {
         if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
             let _ = window.emit("app://close-requested", jobs);
         }
@@ -371,82 +384,8 @@ fn validate_atomic_project_path(app: &tauri::AppHandle, path: &Path) -> Result<(
     ))
 }
 
-fn atomic_replace_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| "Target path has no parent directory".to_string())?;
-    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-
-    let file_name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| "Target path has no file name".to_string())?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = parent.join(format!(
-        ".{file_name}.tmp.{}.{nanos}",
-        std::process::id()
-    ));
-
-    let write_res = (|| -> Result<(), String> {
-        let mut file = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
-        file.write_all(bytes).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-
-        let src_wide: Vec<u16> = tmp_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dst_wide: Vec<u16> = target
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: Both buffers are NUL-terminated UTF-16 paths pointing to valid stack allocations.
-        let ok = unsafe {
-            MoveFileExW(
-                src_wide.as_ptr(),
-                dst_wide.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok == 0 {
-            let err = std::io::Error::last_os_error();
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("Atomic replace failed: {err}"));
-        }
-    }
-
-    #[cfg(not(windows))]
-    {
-        if let Err(err) = std::fs::rename(&tmp_path, target) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("Atomic replace failed: {err}"));
-        }
-    }
-
-    Ok(())
-}
-
 fn atomic_replace_file(target: &Path, contents: &str) -> Result<(), String> {
-    atomic_replace_bytes(target, contents.as_bytes())
+    session_store::atomic_write(target, contents.as_bytes(), false)
 }
 
 const MAX_CLIPBOARD_ASSET_BYTES: usize = 50 * 1024 * 1024;
@@ -495,7 +434,7 @@ fn save_clipboard_asset_to_root(
         .join("assets")
         .join(safe_project)
         .join(format!("paste-{nanos}-{}.{ext}", std::process::id()));
-    atomic_replace_bytes(&target, bytes)?;
+    session_store::atomic_write(&target, bytes, false)?;
     target
         .to_str()
         .map(|s| s.to_string())
@@ -593,6 +532,43 @@ fn write_project_file_atomic(
     atomic_replace_file(&target, &contents)
 }
 
+/// `<appLocalData>/projects`, the only folder the session commands may write to.
+fn session_projects_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_local_data_dir()
+        .map(|dir| dir.join("projects"))
+        .map_err(|e| e.to_string())
+}
+
+/// Renderer → shell: atomically write a session JSON file (`session.tafseer`,
+/// `transcript.json`, `index.json`, `storage.json`). With `keep_backup`, the
+/// previous version is kept as `<name>.bak`.
+#[tauri::command]
+fn write_session_text_atomic(
+    app: tauri::AppHandle,
+    path: String,
+    contents: String,
+    keep_backup: bool,
+) -> Result<(), String> {
+    let root = session_projects_root(&app)?;
+    let target = PathBuf::from(&path);
+    session_store::validate_session_path(&root, &target, session_store::SESSION_TEXT_EXTENSIONS)?;
+    session_store::atomic_write(&target, contents.as_bytes(), keep_backup)
+}
+
+/// Renderer → shell: atomically write a session binary file (`peaks.bin`).
+#[tauri::command]
+fn write_session_bytes_atomic(
+    app: tauri::AppHandle,
+    path: String,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    let root = session_projects_root(&app)?;
+    let target = PathBuf::from(&path);
+    session_store::validate_session_path(&root, &target, session_store::SESSION_BINARY_EXTENSIONS)?;
+    session_store::atomic_write(&target, &bytes, false)
+}
+
 /// Renderer → shell: how many tasks are running. Drives the close dialog and
 /// the tray tooltip; cheap enough to call on every job transition.
 #[tauri::command]
@@ -616,6 +592,16 @@ fn set_running_jobs(app: tauri::AppHandle, count: usize) {
     if let Some(tray) = tray.as_ref() {
         let _ = tray.set_tooltip(Some(tooltip.as_str()));
     }
+}
+
+/// Renderer → shell: how many session saves are in flight. A close request waits
+/// for them the same way it waits for running tasks.
+#[tauri::command]
+fn set_pending_saves(app: tauri::AppHandle, count: usize) {
+    let Some(state) = app.try_state::<SidecarState>() else {
+        return;
+    };
+    state.pending_saves.store(count, Ordering::SeqCst);
 }
 
 /// Close dialog → shell: stop every task and exit.
@@ -647,11 +633,14 @@ pub fn run() {
             acceleration::download_acceleration_pack,
             grant_project_folder_scope,
             write_project_file_atomic,
+            write_session_text_atomic,
+            write_session_bytes_atomic,
             save_clipboard_asset,
             read_clipboard_file_paths,
             secrets::protect_secret,
             secrets::unprotect_secret,
             set_running_jobs,
+            set_pending_saves,
             quit_app,
             minimize_to_tray
         ])
@@ -718,6 +707,7 @@ pub fn run() {
                 job_object: Mutex::new(job_object),
                 tray: Mutex::new(Some(tray)),
                 running_jobs: AtomicUsize::new(0),
+                pending_saves: AtomicUsize::new(0),
             });
 
             // The window is declared in `tauri.conf.json` with `create: false`
@@ -744,14 +734,11 @@ pub fn run() {
             }
             match event {
                 WindowEvent::CloseRequested { api, .. } => {
-                    // Only intercept when there is work to lose; the renderer
-                    // then asks whether to stop it or keep it in the tray.
-                    let jobs = window
-                        .app_handle()
-                        .try_state::<SidecarState>()
-                        .map(|state| state.running_jobs.load(Ordering::SeqCst))
-                        .unwrap_or(0);
-                    if jobs > 0 {
+                    // Only intercept when there is work to lose (running tasks or
+                    // session saves in flight); the renderer then asks whether to
+                    // stop it or keep it in the tray.
+                    let (jobs, saves) = pending_counts(window.app_handle());
+                    if jobs > 0 || saves > 0 {
                         api.prevent_close();
                         let _ = window.emit("app://close-requested", jobs);
                     }

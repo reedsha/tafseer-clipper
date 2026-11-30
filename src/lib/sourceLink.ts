@@ -124,6 +124,8 @@ export function recordSourceMetadata(
       isSubtitleOnlyProject(current) &&
       width &&
       height &&
+      // A session whose aspect ratio the editor chose by hand keeps it.
+      current.config?.resolutionLocked !== true &&
       options?.shouldAutoMatchResolution?.() !== false
     ) {
       const detected = resolutionForDimensions(width, height);

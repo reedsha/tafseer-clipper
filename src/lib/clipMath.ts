@@ -74,11 +74,25 @@ export function applyCutBuffer(
     context.autoPad && Number.isFinite(context.buffer) ? Math.max(0, context.buffer) : 0;
   const safeStart = Number.isFinite(speechStart) ? speechStart : 0;
   const safeEnd = Number.isFinite(speechEnd) ? speechEnd : safeStart;
-  const start = clampToDuration(safeStart - buffer, context.duration);
-  const end = clampToDuration(safeEnd + buffer, context.duration);
+  let start = clampToDuration(safeStart - buffer, context.duration);
+  let end = clampToDuration(safeEnd + buffer, context.duration);
+  if (start > end) [start, end] = [end, start];
+  // A cut shorter than the renderer can produce is refused at trim time rather
+  // than persisted as an unrenderable clip: grow it around its midpoint, bounded
+  // by the lecture. A lecture shorter than the floor stays as long as it is.
+  if (end - start < MIN_RENDERABLE_CLIP_SECONDS) {
+    const midpoint = (start + end) / 2;
+    const half = MIN_RENDERABLE_CLIP_SECONDS / 2;
+    start = clampToDuration(midpoint - half, context.duration);
+    end = clampToDuration(midpoint + half, context.duration);
+    if (end - start < MIN_RENDERABLE_CLIP_SECONDS) {
+      if (start <= 0) end = clampToDuration(start + MIN_RENDERABLE_CLIP_SECONDS, context.duration);
+      else start = clampToDuration(end - MIN_RENDERABLE_CLIP_SECONDS, context.duration);
+    }
+  }
   return {
-    start: roundSeconds(Math.min(start, end)),
-    end: roundSeconds(Math.max(start, end)),
+    start: roundSeconds(start),
+    end: roundSeconds(end),
   };
 }
 

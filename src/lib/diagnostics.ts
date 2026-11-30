@@ -11,6 +11,7 @@ import { getAccelerationPackState } from "@/lib/acceleration";
 import { getHealth, getSidecarUrl, type HealthResponse } from "@/lib/api";
 import { getAppVersion } from "@/lib/appVersion";
 import { isTauriRuntime } from "@/lib/media";
+import { sessionStoreRoot } from "@/lib/projectStorage";
 import { getUpdaterStatus } from "@/lib/updater";
 import { useAiActivityStore } from "@/store/aiActivityStore";
 import type { AiActivityEntry } from "@/lib/aiActivity";
@@ -20,8 +21,6 @@ export interface DiagnosticsInput {
   health: HealthResponse | null;
   sidecarStatus: string;
   sidecarError: string | null;
-  /** Settings → Main → Project folder. */
-  projectFolder: string;
   lastAutosaveError: string | null;
 }
 
@@ -45,7 +44,8 @@ export interface DiagnosticsBundle {
   paths: {
     work_dir: string | null;
     fonts_dir: string | null;
-    project_folder: string | null;
+    /** Managed session store; the user cannot choose this folder. */
+    session_store: string | null;
   };
   storage: {
     last_autosave_error: string | null;
@@ -97,7 +97,7 @@ export async function buildDiagnostics(input: DiagnosticsInput): Promise<string>
     paths: {
       work_dir: health?.work_dir ?? null,
       fonts_dir: health?.fonts_dir ?? null,
-      project_folder: input.projectFolder.trim() || null,
+      session_store: await sessionStoreRoot(),
     },
     storage: {
       last_autosave_error: input.lastAutosaveError,

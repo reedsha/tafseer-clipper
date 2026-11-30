@@ -120,6 +120,7 @@ import {
 import { deliverTaskResult, useJobStore, useTaskJob } from "@/store/jobStore";
 import { useProjectStore } from "@/store/projectStore";
 import { useSettingsStore } from "@/store/settingsStore";
+import { useSessionConfig } from "@/store/sessionConfig";
 import { useUiStore } from "@/store/uiStore";
 import {
   splitAtWordBoundary,
@@ -553,14 +554,16 @@ export function Step3Subtitles() {
   const selectClip = useProjectStore((state) => state.selectClip);
   const setStep = useProjectStore((state) => state.setStep);
   const updateExportSettings = useProjectStore((state) => state.updateExportSettings);
+  const updateProjectConfig = useProjectStore((state) => state.updateProjectConfig);
 
-  const arabicSettings = useSettingsStore((state) => state.arabic);
-  const thaiSettings = useSettingsStore((state) => state.thai);
-  const updateArabic = useSettingsStore((state) => state.updateArabic);
-  const updateThai = useSettingsStore((state) => state.updateThai);
-  const maxCharsPerLine = useSettingsStore((state) => state.editor.maxCharsPerLine);
-  const maxLines = useSettingsStore((state) => state.editor.subtitleMaxLines);
-  const language = useSettingsStore((state) => state.editor.language);
+  // The session's own settings: a saved lecture keeps the look it was made
+  // with, whatever the global defaults say now.
+  const sessionConfig = useSessionConfig();
+  const arabicSettings = sessionConfig.arabic;
+  const thaiSettings = sessionConfig.thai;
+  const maxCharsPerLine = sessionConfig.maxCharsPerLine;
+  const maxLines = sessionConfig.subtitleMaxLines;
+  const language = sessionConfig.language;
   const presets = useSettingsStore((state) => state.presets);
   const activePresetId = useSettingsStore((state) => state.activePresetId);
   const applyPreset = useSettingsStore((state) => state.applyPreset);
@@ -1159,19 +1162,29 @@ export function Step3Subtitles() {
 
   /** Drag/arrow positioning writes the same style fields the preset captures. */
   const nudgeMonitorLine = (kind: SubtitleLine, delta: number) => {
-    const state = useSettingsStore.getState();
     if (kind === "arabic") {
-      updateArabic({
-        verticalOffset: nudgeVerticalOffset(
-          "arabic",
-          resolution,
-          state.arabic.verticalOffset,
-          delta,
-        ),
+      updateProjectConfig({
+        arabic: {
+          ...arabicSettings,
+          verticalOffset: nudgeVerticalOffset(
+            "arabic",
+            resolution,
+            arabicSettings.verticalOffset,
+            delta,
+          ),
+        },
       });
     } else {
-      updateThai({
-        verticalOffset: nudgeVerticalOffset("thai", resolution, state.thai.verticalOffset, delta),
+      updateProjectConfig({
+        thai: {
+          ...thaiSettings,
+          verticalOffset: nudgeVerticalOffset(
+            "thai",
+            resolution,
+            thaiSettings.verticalOffset,
+            delta,
+          ),
+        },
       });
     }
   };

@@ -19,6 +19,7 @@ import {
 } from "@/lib/clipMath";
 import {
   isSubtitleOnlyProject,
+  type MediaInsert,
   type ProjectClip,
   type ProjectData,
   type SubtitleCue,
@@ -69,6 +70,21 @@ interface PendingResult {
 const PENDING_KEY = "tafseer.pendingResults.v1";
 const MAX_PENDING = 50;
 
+/**
+ * A new transcript invalidates timings, but never the editor's own work: tracks
+ * with at least one reviewed or hand-edited line survive. Untouched tracks are
+ * dropped, because they are only a restatement of the old transcript.
+ */
+function keepEditedTracks(
+  subtitles: Record<string, SubtitleCue[]>,
+): Record<string, SubtitleCue[]> {
+  const kept: Record<string, SubtitleCue[]> = {};
+  for (const [clipId, cues] of Object.entries(subtitles)) {
+    if (cues.some((cue) => cue.reviewed === true || cue.edited === true)) kept[clipId] = cues;
+  }
+  return kept;
+}
+
 function applyTranscribe(
   project: ProjectData,
   payload: Extract<TaskResultPayload, { kind: "transcribe" }>,
@@ -78,12 +94,19 @@ function applyTranscribe(
       payload.duration,
       payload.transcript.segments,
     );
+    // Reuse the single full-video clip id so its edited cues and inserts keep
+    // pointing at the same track across a re-transcribe.
+    const existingId = project.clips.length === 1 ? project.clips[0].id : undefined;
     const fullClip = buildFullVideoClip({
       name: project.name,
       sourceFileName: project.sourceFileName,
       duration,
+      existingId,
     });
     if (fullClip) {
+      const subtitles = keepEditedTracks(project.subtitles);
+      const inserts =
+        existingId && project.inserts?.[existingId] ? { [existingId]: project.inserts[existingId] } : undefined;
       return {
         ...project,
         transcriptId: payload.transcriptId,
@@ -92,9 +115,8 @@ function applyTranscribe(
         audioPath: payload.audioPath,
         clips: [fullClip],
         selectedClipId: fullClip.id,
-        // A new transcript invalidates every cue keyed by the old timing/text.
-        subtitles: {},
-        inserts: undefined,
+        subtitles,
+        ...(inserts ? { inserts } : { inserts: undefined }),
         step: project.step < 3 ? 3 : project.step,
       };
     }
@@ -118,8 +140,9 @@ function applyTranscribe(
     transcript: payload.transcript,
     duration: payload.duration,
     audioPath: payload.audioPath,
-    // A new transcript invalidates every cue keyed by the old timing/text.
-    subtitles: {},
+    // Clips survive, so an edited track still has a home. Untouched tracks are
+    // rebuilt from the new transcript instead of lingering with stale timings.
+    subtitles: keepEditedTracks(project.subtitles),
     step: project.step < 2 ? 2 : project.step,
   };
 }
@@ -150,10 +173,19 @@ function applyDiscovery(
       cleanedSubtitles[clipId] = cues;
     }
   }
+  // Inserts are owned by a clip too: a removed clip must not leave footage
+  // pointing at a track that no longer exists (audit B15).
+  const cleanedInserts: Record<string, MediaInsert[]> = {};
+  for (const [clipId, list] of Object.entries(project.inserts ?? {})) {
+    if (validClipIds.has(clipId)) cleanedInserts[clipId] = list;
+  }
   return {
     ...project,
     clips: merged,
     subtitles: cleanedSubtitles,
+    ...(Object.keys(cleanedInserts).length > 0
+      ? { inserts: cleanedInserts }
+      : { inserts: undefined }),
     selectedClipId,
   };
 }

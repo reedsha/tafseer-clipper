@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { toast } from "sonner";
 
 import {
   DEFAULT_EXPORT_SETTINGS,
@@ -7,6 +8,7 @@ import {
   isSubtitleOnlyProject,
   type MediaInsert,
   type ProjectClip,
+  type ProjectConfig,
   type ProjectData,
   type ProjectExportSettings,
   type ProjectMode,
@@ -23,23 +25,20 @@ import {
 } from "@/lib/clipMath";
 import {
   deleteAutosave,
-  deleteAutosaveFile,
   isDesktopRuntime,
   readAutosave,
-  readAutosaveFile,
   toRecentProject,
   writeAutosave,
-  writeAutosaveFile,
 } from "@/lib/projectFile";
+import { projectStorage } from "@/lib/projectStorage";
+import { seedProjectConfig } from "@/lib/projectConfig";
 import { probeMediaSrc, toMediaSrc } from "@/lib/media";
 import {
   applyPendingResults,
   applyTaskResult as mergeTaskResult,
   type TaskResultPayload,
 } from "@/lib/taskResults";
-import { useSettingsStore, type EditorDefaults } from "./settingsStore";
-
-const MAX_RECENT_SESSIONS = 30;
+import { useSettingsStore, globalConfigSource } from "./settingsStore";
 
 /** Discarded clips kept per project as negative examples for a re-roll. */
 const MAX_TRASHED_CLIPS = 20;
@@ -79,6 +78,12 @@ export interface ProjectState {
    */
   relinkSource: (input: { path: string; name: string; size?: number | null }) => void;
   updateProject: (patch: Partial<ProjectData>) => void;
+  /**
+   * Change the open session's own settings (styles, line rules, cut buffer).
+   * The change is stored in the session, so it never reaches another session
+   * and never changes the global defaults.
+   */
+  updateProjectConfig: (patch: Partial<ProjectConfig>) => void;
   setProjectMode: (
     mode: ProjectMode,
     options?: {
@@ -116,6 +121,10 @@ export interface ProjectState {
   applyTaskResult: (projectId: string, payload: TaskResultPayload) => void;
 
   autosave: () => boolean;
+  /** Queue the open session and wait until every queued save is on disk. */
+  flushPendingSaves: (timeoutMs: number) => Promise<boolean>;
+  /** Replace the list with the startup index, keeping the open session's entry. */
+  mergeBootRecents: (list: RecentProject[]) => void;
   resumeRecent: (projectId: string) => Promise<boolean>;
   removeRecent: (projectId: string) => void;
   /** Inline-rename a session (the open one or a listed recent). */
@@ -127,26 +136,13 @@ function stripExtension(fileName: string): string {
   return fileName.replace(/\.[^./\\]+$/, "");
 }
 
+/**
+ * The session list shows every session. Nothing is evicted: a session that
+ * drops out of view is still on disk and still in the index.
+ */
 function upsertRecent(list: RecentProject[], entry: RecentProject): RecentProject[] {
   const next = [entry, ...list.filter((item) => item.id !== entry.id)];
-  return next.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, MAX_RECENT_SESSIONS);
-}
-
-/**
- * Step 3 and Step 4 edit the project's export settings directly. Mirroring the
- * shared fields into Settings → 4 · Export keeps the persisted defaults honest;
- * without it the drawer keeps showing whatever was last edited there while the
- * exported file follows the project.
- */
-function mirrorExportDefaults(patch: Partial<ProjectExportSettings>): void {
-  const mirrored: Partial<EditorDefaults> = {};
-  if (patch.resolution !== undefined) mirrored.resolution = patch.resolution;
-  if (patch.framing !== undefined) mirrored.framing = patch.framing;
-  if (patch.useNvenc !== undefined) mirrored.useNvenc = patch.useNvenc;
-  if (patch.exportSrt !== undefined) mirrored.exportSrt = patch.exportSrt;
-  if (patch.filenameTemplate !== undefined) mirrored.filenameTemplate = patch.filenameTemplate;
-  if (Object.keys(mirrored).length === 0) return;
-  useSettingsStore.getState().updateEditor(mirrored);
+  return next.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 function finiteNumber(value: unknown, fallback: number): number {
@@ -190,7 +186,7 @@ function normalizeRecentProjects(value: unknown): RecentProject[] {
     seen.add(entry.id);
     entries.push(entry);
   }
-  return entries.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, MAX_RECENT_SESSIONS);
+  return entries.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 function touch(project: ProjectData, patch: Partial<ProjectData>): ProjectData {
@@ -207,7 +203,9 @@ function touch(project: ProjectData, patch: Partial<ProjectData>): ProjectData {
   return {
     ...project,
     ...patch,
-    updatedAt: now,
+    // A no-op patch keeps updatedAt too, so an unchanged session serializes to
+    // the same snapshot and the writer skips it.
+    updatedAt: changed ? now : project.updatedAt,
     // Workflow-activity clock for the sidebar's Today/Yesterday groups:
     // opening or auto-saving a session never advances it, only real edits
     // and step changes do.
@@ -378,43 +376,6 @@ export function clampInsertsToDuration(
   return { ...insertsMap, [clipId]: next };
 }
 
-/**
- * Drop the auto-saves of entries evicted from `recentProjects`. The localStorage
- * journal is cleaned synchronously; the durable disk copy is fire-and-forget.
- */
-function pruneEvictedAutosaves(previous: RecentProject[], next: RecentProject[]): void {
-  const kept = new Set(next.map((item) => item.id));
-  const projectFolder = useSettingsStore.getState().storage.projectFolder;
-  for (const entry of previous) {
-    if (kept.has(entry.id)) continue;
-    deleteAutosave(entry.id);
-    void deleteAutosaveFile(entry.id, projectFolder, entry.name);
-  }
-}
-
-/**
- * Write the durable `.tafseer` copy after the fast localStorage write.
- * Fire-and-forget: a failure lands in `lastAutosaveError` (the UI warns) and
- * never interrupts editing.
- */
-function persistAutosaveToDisk(project: ProjectData): void {
-  if (!isDesktopRuntime()) return;
-  const projectFolder = useSettingsStore.getState().storage.projectFolder;
-  void writeAutosaveFile(project, projectFolder)
-    .then(() => {
-      if (useProjectStore.getState().project?.id === project.id) {
-        useProjectStore.setState({ lastAutosaveError: null });
-      }
-    })
-    .catch((error: unknown) => {
-      if (useProjectStore.getState().project?.id === project.id) {
-        useProjectStore.setState({
-          lastAutosaveError: error instanceof Error ? error.message : String(error),
-        });
-      }
-    });
-}
-
 export const useProjectStore = create<ProjectState>()(
   persist(
     (set, get) => ({
@@ -471,10 +432,11 @@ export const useProjectStore = create<ProjectState>()(
           createdAt: now,
           updatedAt: now,
           lastActivityAt: now,
+          // The session captures the editorial settings it was created with.
+          // After this, the global defaults never change this session again.
+          config: seedProjectConfig(globalConfigSource()),
         };
-        const previousRecent = get().recentProjects;
-        const recentProjects = upsertRecent(previousRecent, toRecentProject(project));
-        pruneEvictedAutosaves(previousRecent, recentProjects);
+        const recentProjects = upsertRecent(get().recentProjects, toRecentProject(project));
         set({
           project,
           autosavedAt: null,
@@ -491,9 +453,7 @@ export const useProjectStore = create<ProjectState>()(
         // A task that finished while another session was visible left its result
         // in the journal; merging here is the only place those results land.
         const { project: merged, applied } = applyPendingResults(project);
-        const previousRecent = get().recentProjects;
-        const recentProjects = upsertRecent(previousRecent, toRecentProject(merged));
-        pruneEvictedAutosaves(previousRecent, recentProjects);
+        const recentProjects = upsertRecent(get().recentProjects, toRecentProject(merged));
         set({
           project: merged,
           autosavedAt: null,
@@ -554,6 +514,19 @@ export const useProjectStore = create<ProjectState>()(
         set((state) => {
           if (!state.project) return {};
           return { project: touch(state.project, patch), dirty: true };
+        }),
+
+      updateProjectConfig: (patch) =>
+        set((state) => {
+          const project = state.project;
+          if (!project) return {};
+          // A session saved before the snapshot existed adopts the current
+          // globals once, then keeps its own copy from then on.
+          const current = project.config ?? seedProjectConfig(globalConfigSource());
+          return {
+            project: touch(project, { config: { ...current, ...patch } }),
+            dirty: true,
+          };
         }),
 
       setProjectMode: (mode, options) =>
@@ -877,14 +850,9 @@ export const useProjectStore = create<ProjectState>()(
         }),
 
       updateExportSettings: (patch) => {
-        // Keep one-off pre-clipped file templates and orientation overrides
-        // scoped to this session instead of overwriting global lecture defaults.
-        if (isSubtitleOnlyProject(get().project)) {
-          const { filenameTemplate: _ft, resolution: _res, ...rest } = patch;
-          mirrorExportDefaults(rest);
-        } else {
-          mirrorExportDefaults(patch);
-        }
+        // Per-session edits never rewrite the global defaults (that reverse leak
+        // made a change in one session show up in the next). Globals change only
+        // in Settings.
         set((state) => {
           if (!state.project) return {};
           return {
@@ -914,13 +882,23 @@ export const useProjectStore = create<ProjectState>()(
       autosave: () => {
         const { project, dirty } = get();
         if (!project) return false;
+        if (isDesktopRuntime()) {
+          // The session folder is the only copy. The serialized writer persists
+          // the snapshot; `autosavedAt` follows once it is durable (see
+          // `startProjectAutosave`).
+          projectStorage.enqueue(project);
+          if (dirty) {
+            set({
+              dirty: false,
+              lastAutosaveError: null,
+              recentProjects: upsertRecent(get().recentProjects, toRecentProject(project)),
+            });
+          }
+          return true;
+        }
         const saved = writeAutosave(project);
-        // The durable disk copy is the safety net for exactly the case where
-        // the localStorage journal fails (quota, privacy mode), so it must run
-        // regardless of the journal result.
-        persistAutosaveToDisk(project);
         if (!saved) {
-          set({ lastAutosaveError: "Local journal write failed — the disk copy still saves." });
+          set({ lastAutosaveError: "Local journal write failed." });
           return false;
         }
         const savedAt = Date.now();
@@ -937,7 +915,6 @@ export const useProjectStore = create<ProjectState>()(
           previousRecent,
           toRecentProject({ ...project, updatedAt: savedAt }),
         );
-        pruneEvictedAutosaves(previousRecent, recentProjects);
         set({
           autosavedAt: savedAt,
           dirty: false,
@@ -950,21 +927,28 @@ export const useProjectStore = create<ProjectState>()(
       resumeRecent: async (projectId) => {
         if (get().project && get().dirty) get().autosave();
         try {
-          // Fast path: the localStorage journal holds the newest snapshot.
-          const local = readAutosave(projectId);
-          if (local) {
-            get().openProject(local);
-            set({ autosavedAt: local.updatedAt });
+          if (isDesktopRuntime()) {
+            // The session folder is the source of truth, read after any queued
+            // save of this session has landed.
+            const disk = await projectStorage.load(projectId);
+            if (disk) {
+              get().openProject(disk);
+              set({ autosavedAt: disk.updatedAt });
+              return true;
+            }
+            // Fallback for a journal entry that migration could not copy (and
+            // for the Playwright harness, which fakes the desktop runtime over
+            // an empty filesystem). The next save writes it to the session folder.
+            const legacy = readAutosave(projectId);
+            if (!legacy) return false;
+            get().openProject(legacy);
+            set({ autosavedAt: legacy.updatedAt });
             return true;
           }
-          // Durable fallback: the localStorage copy is gone (quota/cleanup) but
-          // the disk auto-save may still be there.
-          const recent = get().recentProjects.find((item) => item.id === projectId);
-          const projectFolder = useSettingsStore.getState().storage.projectFolder;
-          const disk = await readAutosaveFile(projectId, projectFolder, recent?.name);
-          if (!disk) return false;
-          get().openProject(disk);
-          set({ autosavedAt: disk.updatedAt });
+          const local = readAutosave(projectId);
+          if (!local) return false;
+          get().openProject(local);
+          set({ autosavedAt: local.updatedAt });
           return true;
         } catch {
           return false;
@@ -972,10 +956,14 @@ export const useProjectStore = create<ProjectState>()(
       },
 
       removeRecent: (projectId) => {
-        deleteAutosave(projectId);
         const recent = get().recentProjects.find((item) => item.id === projectId);
-        const projectFolder = useSettingsStore.getState().storage.projectFolder;
-        void deleteAutosaveFile(projectId, projectFolder, recent?.name);
+        // Drop the journal entry in both modes, so the resume fallback can never
+        // resurrect a session the user deleted. Desktop recovery is the trash.
+        deleteAutosave(projectId);
+        if (isDesktopRuntime()) {
+          // Moved to trash (kept 30 days), never deleted outright.
+          void projectStorage.trash(projectId, recent?.name ?? projectId);
+        }
         set((state) => {
           const recentProjects = state.recentProjects.filter((item) => item.id !== projectId);
           if (state.project?.id === projectId) {
@@ -992,6 +980,27 @@ export const useProjectStore = create<ProjectState>()(
           return { recentProjects, lastProjectId };
         });
       },
+
+      flushPendingSaves: async (timeoutMs) => {
+        get().autosave();
+        return projectStorage.flush(timeoutMs);
+      },
+
+      mergeBootRecents: (list) =>
+        set((state) => {
+          // Union, not replacement: the disk index wins for sessions it knows,
+          // but a session the boot could not see (a failed migration, or the E2E
+          // harness faking the runtime) must not vanish from the sidebar.
+          const byId = new Map(state.recentProjects.map((item) => [item.id, item]));
+          for (const entry of list) byId.set(entry.id, entry);
+          const openId = state.project?.id ?? null;
+          const open = openId ? state.recentProjects.find((item) => item.id === openId) : undefined;
+          const indexed = openId ? byId.get(openId) : undefined;
+          if (open && (!indexed || open.updatedAt >= indexed.updatedAt)) byId.set(open.id, open);
+          return {
+            recentProjects: [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt),
+          };
+        }),
 
       markSaved: () => set({ dirty: false, autosavedAt: Date.now() }),
 
@@ -1093,15 +1102,60 @@ export function startProjectAutosave(): () => void {
     schedule();
   });
 
+  // Unsaved edits are pending work too: without this, closing right after an
+  // edit (before the debounce fires) would skip the quit flush and lose it.
+  let lastDirty = useProjectStore.getState().dirty;
+  const unsubscribeDirty = useProjectStore.subscribe((state) => {
+    if (state.dirty === lastDirty) return;
+    lastDirty = state.dirty;
+    if (isDesktopRuntime()) projectStorage.setUnsaved(state.dirty);
+  });
+
   const flush = () => {
     useProjectStore.getState().autosave();
   };
   window.addEventListener("beforeunload", flush);
 
+  const unsubscribeStorage = projectStorage.subscribe((event) => {
+    const current = useProjectStore.getState().project;
+    if (event.type === "saved" && current?.id === event.projectId) {
+      useProjectStore.setState({ autosavedAt: event.savedAt, lastAutosaveError: null });
+    } else if (event.type === "failed" && current?.id === event.projectId) {
+      useProjectStore.setState({ lastAutosaveError: `Could not save to disk: ${event.message}` });
+    }
+  });
+
+  if (isDesktopRuntime()) {
+    void projectStorage
+      .boot(useSettingsStore.getState().storage.projectFolder)
+      .then((recents) => {
+        useProjectStore.getState().mergeBootRecents(recents);
+        const report = projectStorage.migrationReport();
+        if (report && report.failed.length > 0) {
+          // The originals are untouched and the migration retries next launch;
+          // say so instead of pretending everything moved.
+          toast.warning(
+            report.failed.length === 1
+              ? "One older lecture could not be moved into the new save format."
+              : `${report.failed.length} older lectures could not be moved into the new save format.`,
+            {
+              description:
+                "They are still saved where they were and will be retried next time you open the app.",
+            },
+          );
+        }
+      })
+      .catch(() => {
+        /* The list is rebuilt from the session folders on the next launch. */
+      });
+  }
+
   return () => {
     window.clearTimeout(timer);
     unsubscribeProject();
     unsubscribeSettings();
+    unsubscribeDirty();
+    unsubscribeStorage();
     window.removeEventListener("beforeunload", flush);
   };
 }

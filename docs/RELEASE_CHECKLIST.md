@@ -89,9 +89,11 @@ supports 8.1+, and WebView2 is installed by the NSIS bootstrapper when missing
 
 ## 6. Persistence and resume
 
-- [ ] Auto-save writes a `.tafseer` snapshot to the project folder (default `<appLocalDataDir>/projects`, or Settings → Storage → Project folder).
-- [ ] Restarting the app and resuming from Recent restores step, clips and subtitles.
-- [ ] Resuming after a sidecar restart does **not** require re-transcription (transcripts persisted on disk).
+- [ ] Auto-save writes a session folder under `%LOCALAPPDATA%\com.muham.tafseer-clipper\projects\<session-id>\` (`session.tafseer`, `transcript.json`, `peaks.bin`). There is no folder picker in Settings.
+- [ ] Restarting the app and resuming from Sessions restores step, clips and subtitles.
+- [ ] Resuming after a sidecar restart does **not** require re-transcription (transcripts persisted in the session folder).
+- [ ] Deleting a session moves its folder to `projects\trash\`; a 29-day-old folder is kept and a 31-day-old folder is purged on launch.
+- [ ] Deleting `projects\index.json` and relaunching rebuilds the session list from the folders; deleting browser `localStorage` does not remove sessions.
 - [ ] Replacing the lecture clears old subtitle tracks; Recent entries do not multiply.
 - [ ] Settings (API keys, fonts, glossary, presets) survive restart; deleting all presets stays deleted after restart.
 
@@ -104,8 +106,9 @@ supports 8.1+, and WebView2 is installed by the NSIS bootstrapper when missing
 
 ## 8. Uninstall / reinstall
 
-- [ ] Uninstall from Windows Settings removes program files; user data (`%LOCALAPPDATA%\Tafseer Clipper`) is preserved.
-- [ ] Reinstall finds existing fonts/projects and works without reconfiguration.
+- [ ] Uninstall from Windows Settings removes program files; user data (`%LOCALAPPDATA%\Tafseer Clipper` and `%LOCALAPPDATA%\com.muham.tafseer-clipper`) is preserved.
+- [ ] Installing this build over the previous version leaves every `projects\<session-id>\` folder byte-identical (compare a checksum before and after).
+- [ ] Reinstall finds existing fonts/sessions and works without reconfiguration.
 - [ ] Uninstall leaves no running sidecar/ffmpeg processes and no firewall prompts.
 
 ## 9. Diagnostics

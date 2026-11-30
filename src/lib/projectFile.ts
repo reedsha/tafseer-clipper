@@ -20,13 +20,16 @@ import {
   type WizardStep,
 } from "./projectTypes";
 import { DEFAULT_INSERT_RECT, MIN_INSERT_RECT_DIM } from "./insertTiming";
-import { sanitizeWindowsFileName } from "./filenameTemplate";
 import { MIN_RENDERABLE_CLIP_SECONDS } from "./clipMath";
+import { defaultProjectConfig, normalizeProjectConfig } from "./projectConfig";
 
 export { MIN_RENDERABLE_CLIP_SECONDS };
 
 export const PROJECT_FORMAT = "tafseer-project";
+/** Schema of full, self-contained `.tafseer` files (manual Save / Save As). */
 export const PROJECT_SCHEMA_VERSION = 1;
+/** Highest envelope schema this build reads: the desktop gate (see `sessionLayout.ts`). */
+export const GATE_SCHEMA_VERSION = 2;
 export const PROJECT_EXTENSION = ".tafseer";
 
 interface TafseerFile {
@@ -130,7 +133,9 @@ function normalizeInserts(value: unknown): MediaInsert[] {
     if (!isRecord(raw)) return;
     const kind = raw.kind === "image" ? "image" : raw.kind === "video" ? "video" : null;
     const path = str(raw.path).trim();
-    if (!kind || !path) return;
+    // `blob:` and `data:` URLs only live as long as the page that made them;
+    // they are never a durable insert source.
+    if (!kind || !path || /^(blob:|data:)/i.test(path)) return;
     let start = Math.max(0, num(raw.start, 0));
     let end = Math.max(0, num(raw.end, start));
     if (end < start) [start, end] = [end, start];
@@ -213,7 +218,7 @@ function normalizeWords(value: unknown): TranscriptWord[] | undefined {
   return words.length > 0 ? words : undefined;
 }
 
-function normalizeTranscript(value: unknown): TranscriptData | null {
+export function normalizeTranscript(value: unknown): TranscriptData | null {
   if (!isRecord(value) || !Array.isArray(value.segments)) return null;
   return {
     language: strOrNull(value.language),
@@ -277,6 +282,11 @@ function normalizeProject(raw: unknown): ProjectData {
     if (Object.keys(parsedInserts).length > 0) inserts = parsedInserts;
   }
 
+  // The session's own settings block. It is validated against the global
+  // defaults, so a malformed block is dropped and the session keeps following
+  // the globals instead of rendering with a half-read style.
+  const config = normalizeProjectConfig(project.config, defaultProjectConfig());
+
   return {
     schemaVersion: 1,
     id: str(project.id) || crypto.randomUUID(),
@@ -336,6 +346,10 @@ function normalizeProject(raw: unknown): ProjectData {
     // Sessions saved before this field existed inherit updatedAt so their
     // Today/Yesterday grouping keeps working.
     lastActivityAt: num(project.lastActivityAt, num(project.updatedAt, Date.now())),
+    // Additive block: absent in every project saved before it existed. When it
+    // is present it is the session's own settings; when it is missing the
+    // session follows the global defaults.
+    ...(config ? { config } : {}),
   };
 }
 
@@ -346,10 +360,15 @@ export function parseProjectFile(text: string): ProjectData {
   } catch {
     throw new Error("This file is not valid JSON.");
   }
+  return parseProjectPayload(payload);
+}
+
+/** Validate and normalize an already-parsed envelope (full file or desktop gate). */
+export function parseProjectPayload(payload: unknown): ProjectData {
   if (!isRecord(payload) || payload.format !== PROJECT_FORMAT) {
     throw new Error("This is not a Tafseer Clipper .tafseer project file.");
   }
-  if (num(payload.schemaVersion, 0) > PROJECT_SCHEMA_VERSION) {
+  if (num(payload.schemaVersion, 0) > GATE_SCHEMA_VERSION) {
     throw new Error(
       "This project was saved by a newer app version. Update Tafseer Clipper and try again.",
     );
@@ -580,15 +599,15 @@ export async function openProjectFile(): Promise<ProjectData | null> {
 /* Auto-save journal (localStorage)                                            */
 /* -------------------------------------------------------------------------- */
 
-const AUTOSAVE_PREFIX = "tafseer.autosave.v1.";
+export const AUTOSAVE_PREFIX = "tafseer.autosave.v1.";
 
 function autosaveKey(projectId: string): string {
   return `${AUTOSAVE_PREFIX}${projectId}`;
 }
 
 export function writeAutosave(project: ProjectData): boolean {
-  // In the desktop runtime the full `.tafseer` state lives on disk (see
-  // writeAutosaveFile); localStorage only keeps the lightweight session index.
+  // In the desktop runtime sessions live in the session store (see
+  // projectStorage.ts); this journal is the browser-only fallback.
   if (isDesktopRuntime()) return true;
   try {
     localStorage.setItem(
@@ -656,197 +675,15 @@ export function listAutosavedProjectIds(): string[] {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Durable auto-save (Tauri plugin-fs)                                         */
+/* Runtime detection                                                           */
 /* -------------------------------------------------------------------------- */
 
 /**
- * `true` when the renderer runs inside the Tauri shell, where `plugin-fs` is
- * available. Plain-browser builds skip disk auto-save entirely.
+ * `true` when the renderer runs inside the Tauri shell, where sessions live in
+ * the desktop session store (see `projectStorage.ts`). Plain-browser builds
+ * keep the localStorage journal instead.
  */
 export function isDesktopRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-/** Default folder under `<appLocalDataDir>` used when Settings sets no folder. */
-const DISK_AUTOSAVE_FOLDER = "projects";
-
-/** Maps a project id to the last disk path written, so reads need no listing. */
-const AUTOSAVE_PATH_PREFIX = "tafseer.autosave.disk.v1.";
-
-function autosavePathKey(projectId: string): string {
-  return `${AUTOSAVE_PATH_PREFIX}${projectId}`;
-}
-
-function rememberAutosavePath(projectId: string, filePath: string): void {
-  try {
-    localStorage.setItem(autosavePathKey(projectId), filePath);
-  } catch {
-    /* Storage unavailable — reads can still fall back to the derived name. */
-  }
-}
-
-function readRememberedAutosavePath(projectId: string): string | null {
-  try {
-    return localStorage.getItem(autosavePathKey(projectId));
-  } catch {
-    return null;
-  }
-}
-
-function forgetAutosavePath(projectId: string): void {
-  try {
-    localStorage.removeItem(autosavePathKey(projectId));
-  } catch {
-    /* Storage unavailable — nothing to clean up. */
-  }
-}
-
-function shortProjectId(projectId: string): string {
-  return projectId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8) || "project";
-}
-
-/** `<sanitized name>-<short id>.tafseer` — the durable auto-save file name. */
-export function diskAutosaveFileName(project: Pick<ProjectData, "id" | "name">): string {
-  const base = sanitizeWindowsFileName(project.name, "project").slice(0, 80);
-  return `${base}-${shortProjectId(project.id)}${PROJECT_EXTENSION}`;
-}
-
-/** `storage.projectFolder` when set, else `<appLocalDataDir>/projects`. */
-async function resolveAutosaveFolder(projectFolder: string): Promise<string> {
-  const trimmed = projectFolder.trim();
-  if (trimmed) return trimmed;
-  const { appLocalDataDir, join } = await import("@tauri-apps/api/path");
-  return join(await appLocalDataDir(), DISK_AUTOSAVE_FOLDER);
-}
-
-/**
- * Write a compact `.tafseer` snapshot to the durable auto-save folder.
- * Returns the absolute path; throws when the write fails so the store can
- * surface `lastAutosaveError`. Only call this from {@link isDesktopRuntime}.
- */
-export async function writeAutosaveFile(
-  project: ProjectData,
-  projectFolder: string,
-): Promise<string> {
-  const fs = await import("@tauri-apps/plugin-fs");
-  const { join, appLocalDataDir } = await import("@tauri-apps/api/path");
-  const trimmed = projectFolder.trim();
-
-  // Try to grant scope for a user-selected folder on any drive (TAU-01).
-  let primaryFolder = trimmed;
-  let usedFallback = false;
-  if (trimmed) {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("grant_project_folder_scope", { folderPath: trimmed });
-    } catch {
-      primaryFolder = "";
-    }
-  }
-
-  const fallbackFolder = await join(await appLocalDataDir(), DISK_AUTOSAVE_FOLDER);
-
-  const writeOnce = async (folder: string): Promise<string> => {
-    await fs.mkdir(folder, { recursive: true });
-    const filePath = await join(folder, diskAutosaveFileName(project));
-    await writeProjectAtomicDesktop(
-      filePath,
-      serializeProject({ ...project, updatedAt: Date.now() }, false),
-    );
-    rememberAutosavePath(project.id, filePath);
-    return filePath;
-  };
-
-  if (primaryFolder) {
-    try {
-      return await writeOnce(primaryFolder);
-    } catch {
-      usedFallback = true;
-      // Fall through to the local backup folder.
-    }
-  } else if (trimmed) {
-    usedFallback = true;
-  }
-
-  const savedPath = await writeOnce(fallbackFolder);
-  if (usedFallback) {
-    throw new Error("Custom folder not writable; saved to local backup");
-  }
-  return savedPath;
-}
-
-/**
- * Read the durable auto-save for a project. Never throws: returns `null` when
- * the app is not running in Tauri, the file is missing, or the payload is bad.
- */
-export async function readAutosaveFile(
-  projectId: string,
-  projectFolder: string,
-  projectName?: string,
-): Promise<ProjectData | null> {
-  if (!isDesktopRuntime()) return null;
-  try {
-    const fs = await import("@tauri-apps/plugin-fs");
-    const { join } = await import("@tauri-apps/api/path");
-    const folder = await resolveAutosaveFolder(projectFolder);
-    const candidates: string[] = [];
-    const remembered = readRememberedAutosavePath(projectId);
-    if (remembered) candidates.push(remembered);
-    if (projectName !== undefined) {
-      candidates.push(
-        await join(folder, diskAutosaveFileName({ id: projectId, name: projectName })),
-      );
-    }
-    for (const filePath of candidates) {
-      try {
-        if (!(await fs.exists(filePath))) continue;
-        const project = parseProjectFile(await fs.readTextFile(filePath));
-        rememberAutosavePath(projectId, filePath);
-        return project;
-      } catch {
-        /* Try the next candidate if one copy is missing or unreadable. */
-      }
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Delete the durable auto-save for a project. Never throws: returns `true` when
- * at least one file was removed.
- */
-export async function deleteAutosaveFile(
-  projectId: string,
-  projectFolder: string,
-  projectName?: string,
-): Promise<boolean> {
-  if (!isDesktopRuntime()) return false;
-  try {
-    const fs = await import("@tauri-apps/plugin-fs");
-    const { join } = await import("@tauri-apps/api/path");
-    const folder = await resolveAutosaveFolder(projectFolder);
-    const candidates = new Set<string>();
-    const remembered = readRememberedAutosavePath(projectId);
-    if (remembered) candidates.add(remembered);
-    if (projectName !== undefined) {
-      candidates.add(await join(folder, diskAutosaveFileName({ id: projectId, name: projectName })));
-    }
-    let removed = false;
-    for (const filePath of candidates) {
-      try {
-        if (await fs.exists(filePath)) {
-          await fs.remove(filePath);
-          removed = true;
-        }
-      } catch {
-        /* Keep trying the remaining candidates. */
-      }
-    }
-    forgetAutosavePath(projectId);
-    return removed;
-  } catch {
-    return false;
-  }
-}
