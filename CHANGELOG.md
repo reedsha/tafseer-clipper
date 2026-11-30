@@ -11,6 +11,13 @@ Conventional Commit into `main`, and a `chore(release): vX.Y.Z` pull request
 appears that bumps every version anchor and regenerates this file. Merging that
 pull request creates the `vX.Y.Z` tag and starts the Windows release build.
 
+## [1.2.1](https://github.com/reedsha/tafseer-clipper/compare/v1.2.0...v1.2.1) (2026-11-30)
+
+
+### Features
+
+* **storage:** redesign session storage, bundles, and session truth ([#95](https://github.com/reedsha/tafseer-clipper/issues/95)) ([34a2398](https://github.com/reedsha/tafseer-clipper/commit/34a23987a23b30e1c17f28ac13cd909d391c4f3e))
+
 ## [1.2.0](https://github.com/reedsha/tafseer-clipper/compare/v1.1.0...v1.2.0) (2026-11-27)
 
 
