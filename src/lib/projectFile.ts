@@ -13,6 +13,8 @@ import {
   type MediaInsert,
   type ProjectClip,
   type ProjectData,
+  type ProjectProvenance,
+  type RenderRecord,
   type RecentProject,
   type SubtitleCue,
   type TranscriptData,
@@ -50,12 +52,23 @@ export function suggestProjectFileName(project: Pick<ProjectData, "name">): stri
 }
 
 export function serializeProject(project: ProjectData, pretty = true): string {
+  // An empty history or provenance block is noise in the file: it carries no
+  // information and would only grow the gate.
+  const payload: ProjectData = {
+    ...project,
+    ...(project.renders && Object.keys(project.renders).length > 0
+      ? {}
+      : { renders: undefined }),
+    ...(project.provenance && Object.keys(project.provenance).length > 0
+      ? {}
+      : { provenance: undefined }),
+  };
   const file: TafseerFile = {
     format: PROJECT_FORMAT,
     schemaVersion: PROJECT_SCHEMA_VERSION,
     app: "Tafseer Clipper",
     savedAt: new Date().toISOString(),
-    project,
+    project: payload,
   };
   return pretty ? JSON.stringify(file, null, 2) : JSON.stringify(file);
 }
@@ -133,9 +146,12 @@ function normalizeInserts(value: unknown): MediaInsert[] {
     if (!isRecord(raw)) return;
     const kind = raw.kind === "image" ? "image" : raw.kind === "video" ? "video" : null;
     const path = str(raw.path).trim();
-    // `blob:` and `data:` URLs only live as long as the page that made them;
-    // they are never a durable insert source.
-    if (!kind || !path || /^(blob:|data:)/i.test(path)) return;
+    // `blob:` and `data:` URLs only live as long as the page that made them.
+    // A saved file must not carry one: the insert could never be found again.
+    // The browser build has no session folder and no other option, so it keeps
+    // them for the length of the session.
+    if (!kind || !path) return;
+    if (/^(blob:|data:)/i.test(path) && isDesktopRuntime()) return;
     let start = Math.max(0, num(raw.start, 0));
     let end = Math.max(0, num(raw.end, start));
     if (end < start) [start, end] = [end, start];
@@ -198,13 +214,65 @@ function normalizeClips(value: unknown): ProjectClip[] {
       speechEnd,
       approved: raw.approved === true,
       createdAt: num(raw.createdAt, Date.now()),
+      // A clip saved before the speech bounds were stored separately has the
+      // padded bounds in both places. Marking it keeps the cut buffer from
+      // padding it a second time (audit B11).
+      ...(raw.legacyBounds === true
+        ? { legacyBounds: true }
+        : speechStart === start && speechEnd === end
+          ? { legacyBounds: true }
+          : {}),
     });
   });
   return clips;
 }
 
-function normalizeWords(value: unknown): TranscriptWord[] | undefined {
-  if (!Array.isArray(value) || value.length === 0) return undefined;
+/** Read the "what produced this session" block. */
+function normalizeProvenance(value: unknown): ProjectProvenance | null {
+  if (!isRecord(value)) return null;
+  const result: ProjectProvenance = {};
+  if (isRecord(value.transcription)) {
+    result.transcription = {
+      mode: str(value.transcription.mode, "unknown"),
+      model: strOrNull(value.transcription.model),
+    };
+  }
+  if (isRecord(value.analysis)) {
+    result.analysis = {
+      mode: str(value.analysis.mode, "unknown"),
+      model: strOrNull(value.analysis.model),
+    };
+  }
+  if (isRecord(value.decisionSlot)) {
+    result.decisionSlot = {
+      model: strOrNull(value.decisionSlot.model),
+      format: strOrNull(value.decisionSlot.format),
+    };
+  }
+  if (value.stylePresetId !== undefined) result.stylePresetId = strOrNull(value.stylePresetId);
+  if (value.promptPresetId !== undefined) result.promptPresetId = strOrNull(value.promptPresetId);
+  return Object.keys(result).length > 0 ? result : null;
+}
+
+/** Read the render history block. */
+function normalizeRenders(value: unknown): Record<string, RenderRecord> | null {
+  if (!isRecord(value)) return null;
+  const renders: Record<string, RenderRecord> = {};
+  for (const [clipId, raw] of Object.entries(value)) {
+    if (!isRecord(raw)) continue;
+    renders[clipId] = {
+      status: raw.status === "error" ? "error" : "done",
+      renderedAt: num(raw.renderedAt, 0),
+      outputPath: strOrNull(raw.outputPath),
+      srtPath: strOrNull(raw.srtPath),
+      encoder: strOrNull(raw.encoder),
+      detail: strOrNull(raw.detail),
+    };
+  }
+  return Object.keys(renders).length > 0 ? renders : null;
+}
+
+function normalizeWords(value: unknown): TranscriptWord[] | undefined {  if (!Array.isArray(value) || value.length === 0) return undefined;
   const words: TranscriptWord[] = [];
   for (const item of value) {
     if (!isRecord(item)) continue;
@@ -287,6 +355,9 @@ function normalizeProject(raw: unknown): ProjectData {
   // the globals instead of rendering with a half-read style.
   const config = normalizeProjectConfig(project.config, defaultProjectConfig());
 
+  const provenance = normalizeProvenance(project.provenance);
+  const renders = normalizeRenders(project.renders);
+
   return {
     schemaVersion: 1,
     id: str(project.id) || crypto.randomUUID(),
@@ -350,6 +421,8 @@ function normalizeProject(raw: unknown): ProjectData {
     // is present it is the session's own settings; when it is missing the
     // session follows the global defaults.
     ...(config ? { config } : {}),
+    ...(provenance ? { provenance } : {}),
+    ...(renders && Object.keys(renders).length > 0 ? { renders } : {}),
   };
 }
 

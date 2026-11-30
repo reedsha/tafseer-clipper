@@ -91,7 +91,6 @@ import {
   probeInsertMedia,
   probeMediaSrc,
   readClipboardFilePaths,
-  saveClipboardImage,
   subscribeNativeDrops,
   toMediaSrc,
   type InsertMediaPick,
@@ -121,6 +120,7 @@ import { deliverTaskResult, useJobStore, useTaskJob } from "@/store/jobStore";
 import { useProjectStore } from "@/store/projectStore";
 import { useSettingsStore } from "@/store/settingsStore";
 import { useSessionConfig } from "@/store/sessionConfig";
+import { ownSessionAsset, resolveInsertPath } from "@/lib/sessionAssets";
 import { useUiStore } from "@/store/uiStore";
 import {
   splitAtWordBoundary,
@@ -1492,9 +1492,13 @@ export function Step3Subtitles() {
     let cancelled = false;
     void (async () => {
       const next = new Set<string>();
+      const sessionId = useProjectStore.getState().project?.id ?? null;
       for (const item of inserts) {
-        if (/^(https?:|data:|blob:)/i.test(item.path)) continue;
-        const src = toMediaSrc(item.path);
+        // A relative path belongs to the session folder and is resolved
+        // against it, so a missing asset is detected there too.
+        const absolute = await resolveInsertPath(sessionId, item.path);
+        if (!absolute) continue;
+        const src = toMediaSrc(absolute);
         if (!src) continue;
         const probe = await probeMediaSrc(src);
         if (!probe.ok && probe.status !== null) {
@@ -1520,9 +1524,28 @@ export function Step3Subtitles() {
       let anyTrimmed = false;
 
       for (const pick of picks) {
+        // The session owns its media: the file is copied into the session's
+        // `assets/` folder and the project records a relative path, so the
+        // session still works when it is moved to another machine.
+        let ownedPath: string | null = null;
+        try {
+          ownedPath = await ownSessionAsset(projectNow.id, pick);
+        } catch (error) {
+          toast.error("Could not store the media", {
+            description: `${pick.name}: ${error instanceof Error ? error.message : String(error)}`,
+          });
+          continue;
+        }
+        const insertPath = ownedPath ?? pick.path;
+
         let meta: { duration: number | null; width: number | null; height: number | null };
         try {
-          meta = await probeInsertMedia(pick.path, pick.kind);
+          // The probe needs a real file, so the absolute path is used here.
+          const probePath = await resolveInsertPath(
+            ownedPath ? projectNow.id : null,
+            insertPath,
+          );
+          meta = await probeInsertMedia(probePath ?? insertPath, pick.kind);
         } catch (error) {
           toast.error("Could not load media", {
             description: `${pick.name}: ${error instanceof Error ? error.message : String(error)}`,
@@ -1557,7 +1580,7 @@ export function Step3Subtitles() {
         const created: MediaInsert = {
           id: crypto.randomUUID(),
           kind: pick.kind,
-          path: pick.path,
+          path: insertPath,
           name: pick.name,
           start: placement.start,
           end: placement.end,
@@ -1877,7 +1900,6 @@ export function Step3Subtitles() {
         return;
       }
 
-      const projectId = useProjectStore.getState().project?.id ?? "default";
       const items = Array.from(event.clipboardData?.items ?? []);
       const files = Array.from(event.clipboardData?.files ?? []);
 
@@ -1908,19 +1930,20 @@ export function Step3Subtitles() {
               }
             }
             if (blob.type.startsWith("image/") || classifyInsertFile(blob.name) === "image") {
-              try {
-                const saved = await saveClipboardImage(projectId, blob, blob.name);
-                if (saved) picks.push(saved);
-              } catch (error) {
-                toast.error("Could not paste image", {
-                  description: error instanceof Error ? error.message : String(error),
-                });
-              }
+              // A pasted blob only lives as long as this page, so it is
+              // materialized into the session's assets folder.
+              picks.push({
+                path: URL.createObjectURL(blob),
+                name: blob.name || "pasted-image.png",
+                kind: "image",
+                file: blob,
+              });
             } else if (blob.type.startsWith("video/") || classifyInsertFile(blob.name) === "video") {
               picks.push({
                 path: URL.createObjectURL(blob),
                 name: blob.name || "pasted-video.mp4",
                 kind: "video",
+                file: blob,
               });
             }
           }

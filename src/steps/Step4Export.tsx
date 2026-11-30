@@ -70,6 +70,7 @@ import { useProjectStore } from "@/store/projectStore";
 import { IDLE_RENDER_JOB, useRenderStore, type ClipStatus } from "@/store/renderStore";
 import { useSettingsStore } from "@/store/settingsStore";
 import { useSessionConfig } from "@/store/sessionConfig";
+import { resolveInsertPath } from "@/lib/sessionAssets";
 
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                     */
@@ -246,6 +247,8 @@ export function Step4Export() {
     const paths = new Set<string>();
     for (const clip of approvedClips) {
       for (const ins of project.inserts[clip.id] ?? []) {
+        // A relative path belongs to the session folder and is probed there,
+        // so a missing asset is reported for owned media too.
         if (ins.path && !/^(https?:|data:|blob:)/i.test(ins.path)) {
           paths.add(ins.path);
         }
@@ -259,7 +262,9 @@ export function Step4Export() {
     void (async () => {
       const missing: string[] = [];
       for (const path of paths) {
-        const src = toMediaSrc(path);
+        const absolute = await resolveInsertPath(project.id, path);
+        if (!absolute) continue;
+        const src = toMediaSrc(absolute);
         if (!src) continue;
         const probe = await probeMediaSrc(src);
         if (!probe.ok && probe.status !== null) {
@@ -271,7 +276,7 @@ export function Step4Export() {
     return () => {
       cancelled = true;
     };
-  }, [approvedClips, project?.inserts]);
+  }, [approvedClips, project?.inserts, project?.id]);
 
   /* ------------------------------ guards ------------------------------ */
   if (!project) {
@@ -413,9 +418,16 @@ export function Step4Export() {
             <ul className="space-y-2">
               {approvedClips.map((clip: ProjectClip, index) => {
                 const state = job.clips.find((item) => item.index === index);
-                const status: ClipStatus = state?.status ?? "queued";
-                const name = state?.outputPath
-                  ? state.outputPath.split(/[\\/]/).pop() ?? state.outputPath
+                // The live job is gone after a restart, so the stored history
+                // from the session's gate is shown instead.
+                const stored = project.renders?.[clip.id] ?? null;
+                const status: ClipStatus = state?.status ?? (stored ? "done" : "queued");
+                const outputPath = state?.outputPath ?? stored?.outputPath ?? null;
+                const srtPath = state?.srtPath ?? stored?.srtPath ?? null;
+                const encoder = state?.encoder ?? stored?.encoder ?? null;
+                const detail = state?.detail ?? stored?.detail ?? null;
+                const name = outputPath
+                  ? outputPath.split(/[\\/]/).pop() ?? outputPath
                   : (plannedNames[index] ?? "");
                 const cues = (project.subtitles[clip.id] ?? []).filter(
                   (cue) => cue.arabic || cue.thai,
@@ -466,13 +478,13 @@ export function Step4Export() {
                             <Crop className="size-3" />
                             {framingApplies ? framingLabel : "—"}
                           </span>
-                          {state?.srtPath ? (
+                          {srtPath ? (
                             <span className="flex items-center gap-1">
                               <Subtitles className="size-3" />
                               .SRT
                             </span>
                           ) : null}
-                          {state?.encoder ? <span>{encoderLabel(state.encoder)}</span> : null}
+                          {encoder ? <span>{encoderLabel(encoder)}</span> : null}
                         </div>
 
                         {status === "rendering" ? (
@@ -493,15 +505,15 @@ export function Step4Export() {
                           </div>
                         ) : null}
 
-                        {status === "done" && state?.outputPath ? (
+                        {status === "done" && outputPath ? (
                           <p className="mt-1.5 break-all font-mono text-[10px] text-muted-foreground/80">
-                            {state.outputPath}
+                            {outputPath}
                           </p>
                         ) : null}
 
-                        {status === "error" && state?.detail ? (
+                        {status === "error" && detail ? (
                           <p className="mt-1.5 text-[10px] leading-relaxed text-destructive">
-                            {state.detail}
+                            {detail}
                           </p>
                         ) : null}
                       </div>

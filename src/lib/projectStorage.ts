@@ -23,7 +23,12 @@ import {
   type StorageMarker,
 } from "./sessionMigration";
 import { SessionDisk, migrationPortFor, type SessionFs } from "./sessionDisk";
-import { LAYOUT_VERSION, PROJECTS_DIR_NAME, joinPath } from "./sessionLayout";
+import {
+  LAYOUT_VERSION,
+  PROJECTS_DIR_NAME,
+  isSafeSessionId,
+  joinPath,
+} from "./sessionLayout";
 import {
   createSessionWriteQueue,
   type SessionWriteOutcome,
@@ -289,6 +294,16 @@ export async function sessionStoreRoot(): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * The absolute path of a session's folder, or `null` outside the desktop shell.
+ * A relative asset path (`assets/<name>`) is resolved against it.
+ */
+export async function sessionFolderPath(sessionId: string): Promise<string | null> {
+  const root = await sessionStoreRoot();
+  if (!root || !isSafeSessionId(sessionId)) return null;
+  return joinPath(root, sessionId);
 }
 
 async function createTauriSessionDisk(): Promise<SessionDisk> {

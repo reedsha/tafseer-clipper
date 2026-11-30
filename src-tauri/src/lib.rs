@@ -569,6 +569,116 @@ fn write_session_bytes_atomic(
     session_store::atomic_write(&target, &bytes, false)
 }
 
+/// Media the app may own inside a session folder.
+const INSERT_ASSET_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "gif", "mp4", "mov", "mkv", "webm", "avi", "m4v",
+];
+
+/// The extension of an imported media file, or an error naming the problem.
+fn normalize_insert_asset_extension(extension: &str) -> Result<&'static str, String> {
+    let cleaned = extension
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    INSERT_ASSET_EXTENSIONS
+        .iter()
+        .find(|candidate| **candidate == cleaned)
+        .copied()
+        .ok_or_else(|| format!("Unsupported media format: {cleaned}"))
+}
+
+/// The `assets` folder of one session, inside the projects root.
+fn session_assets_dir(app: &tauri::AppHandle, project_id: &str) -> Result<PathBuf, String> {
+    let root = session_projects_root(app)?;
+    let safe = sanitize_asset_project_id(project_id);
+    // The session folder is named after the session id, so a sanitized id that
+    // differs from the original would put the assets in the wrong folder.
+    if safe != project_id {
+        return Err("Session id cannot be used as a folder name".to_string());
+    }
+    Ok(root.join(safe).join("assets"))
+}
+
+/// A file name for an imported asset: readable, unique, and safe on disk.
+fn asset_file_name(suggested: &str, extension: &str) -> String {
+    let stem = Path::new(suggested)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("asset")
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+        .take(48)
+        .collect::<String>();
+    let stem = if stem.is_empty() {
+        "asset".to_string()
+    } else {
+        stem
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{stem}-{nanos}-{}.{extension}", std::process::id())
+}
+
+/// Renderer → shell: import media bytes into the session's `assets` folder.
+/// Returns the path relative to the session folder (`assets/<name>`).
+#[tauri::command]
+fn import_session_asset(
+    app: tauri::AppHandle,
+    project_id: String,
+    bytes: Vec<u8>,
+    suggested_name: String,
+) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("The media file is empty".to_string());
+    }
+    if bytes.len() > MAX_CLIPBOARD_ASSET_BYTES {
+        return Err("The media file exceeds the 50 MB limit".to_string());
+    }
+    let extension = normalize_insert_asset_extension(
+        Path::new(&suggested_name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or(""),
+    )?;
+    let dir = session_assets_dir(&app, &project_id)?;
+    let file_name = asset_file_name(&suggested_name, extension);
+    session_store::atomic_write(&dir.join(&file_name), &bytes, false)?;
+    Ok(format!("assets/{file_name}"))
+}
+
+/// Renderer → shell: copy a media file from disk into the session's `assets`
+/// folder. Returns the path relative to the session folder.
+#[tauri::command]
+fn import_session_asset_file(
+    app: tauri::AppHandle,
+    project_id: String,
+    source_path: String,
+) -> Result<String, String> {
+    let source = PathBuf::from(&source_path);
+    let extension = normalize_insert_asset_extension(
+        source
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or(""),
+    )?;
+    let bytes = std::fs::read(&source).map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_CLIPBOARD_ASSET_BYTES {
+        return Err("The media file exceeds the 50 MB limit".to_string());
+    }
+    let dir = session_assets_dir(&app, &project_id)?;
+    let file_name = asset_file_name(
+        source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("asset"),
+        extension,
+    );
+    session_store::atomic_write(&dir.join(&file_name), &bytes, false)?;
+    Ok(format!("assets/{file_name}"))
+}
+
 /// Renderer → shell: how many tasks are running. Drives the close dialog and
 /// the tray tooltip; cheap enough to call on every job transition.
 #[tauri::command]
@@ -635,6 +745,8 @@ pub fn run() {
             write_project_file_atomic,
             write_session_text_atomic,
             write_session_bytes_atomic,
+            import_session_asset,
+            import_session_asset_file,
             save_clipboard_asset,
             read_clipboard_file_paths,
             secrets::protect_secret,

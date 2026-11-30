@@ -529,6 +529,16 @@ export function Step1Ingest() {
             transcript,
             duration: result.duration,
             audioPath: result.audio_path,
+            // Which engine produced this transcript, kept for provenance.
+            provenance: {
+              transcription: {
+                mode: settings.transcriptionMode === "local" ? "local" : "cloud",
+                model:
+                  settings.transcriptionMode === "local"
+                    ? settings.whisper.model
+                    : (settings.cloudStt.model || settings.cloud.model || null),
+              },
+            },
           };
         } catch (caught) {
           useAiActivityStore

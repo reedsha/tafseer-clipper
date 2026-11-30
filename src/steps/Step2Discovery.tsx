@@ -374,18 +374,38 @@ export function Step2Discovery() {
     setShuttleRate(1);
   }, [selectedId]);
 
-  // Re-apply the cut buffer whenever the session's buffer changes, so trimming
-  // stays reversible: the raw speech bounds are never overwritten. The buffer
-  // comes from the session, so opening a lecture never re-cuts it (audit B2).
+  /**
+   * Re-apply the cut buffer when the session's buffer changes, so trimming
+   * stays reversible: the raw speech bounds are never overwritten.
+   *
+   * It deliberately does nothing when a session is opened. The buffer belongs
+   * to the session, so opening a lecture can never re-cut it (audit B2), and a
+   * session saved before the settings snapshot keeps the cuts it was made
+   * with instead of being silently re-cut by the current global default.
+   */
+  const appliedBufferRef = useRef<{ id: string; buffer: number; autoPad: boolean } | null>(
+    null,
+  );
   useEffect(() => {
     const current = useProjectStore.getState().project;
-    if (!current || current.clips.length === 0) return;
-    const context = {
-      duration: current.duration,
-      buffer: sessionConfig.cutBufferSeconds,
-      autoPad: sessionConfig.autoPad,
-    };
+    if (!current) {
+      appliedBufferRef.current = null;
+      return;
+    }
+    const previous = appliedBufferRef.current;
+    const buffer = sessionConfig.cutBufferSeconds;
+    const autoPad = sessionConfig.autoPad;
+    appliedBufferRef.current = { id: current.id, buffer, autoPad };
+    // A different session, or the first look at this one: nothing to re-apply.
+    if (!previous || previous.id !== current.id) return;
+    if (previous.buffer === buffer && previous.autoPad === autoPad) return;
+    if (current.clips.length === 0) return;
+
+    const context = { duration: current.duration, buffer, autoPad };
     const next = current.clips.map((clip) => {
+      // A clip saved before the speech bounds were kept separately has the
+      // padded bounds in both places; padding it again would shrink it twice.
+      if (clip.legacyBounds) return clip;
       const range = applyCutBuffer(clip.speechStart, clip.speechEnd, context);
       if (
         Math.abs(range.start - clip.start) < 0.0005 &&
@@ -489,6 +509,13 @@ export function Step2Discovery() {
             kind: "discovery" as const,
             proposals,
             replaceAll,
+            // Which engine produced these proposals, kept for provenance.
+            provenance: {
+              analysis: {
+                mode: settings.analysisMode === "local" ? "local" : "cloud",
+                model: result.model || null,
+              },
+            },
           };
         } catch (caught) {
           useAiActivityStore

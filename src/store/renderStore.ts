@@ -23,6 +23,9 @@ import { buildCuesFromTranscript } from "@/lib/subtitleCues";
 import { assStyleToSpec, resolveAssStyles } from "@/lib/subtitleStyles";
 import { wrapArabicText, wrapSubtitleText } from "@/lib/subtitleWrap";
 import { useProjectStore } from "./projectStore";
+import { projectStorage } from "@/lib/projectStorage";
+import { resolveInsertPath } from "@/lib/sessionAssets";
+import type { RenderRecord } from "@/lib/projectTypes";
 import { resolveSessionConfig } from "@/lib/projectConfig";
 import { useSettingsStore } from "./settingsStore";
 
@@ -105,10 +108,39 @@ function toRenderCues(
   return { cues: valid, skipped };
 }
 
-function toRenderInserts(
+/**
+ * Record what a render produced for one clip.
+ *
+ * The history belongs to the session, so it is written into the session's
+ * gate. For the open session that is a store update; for a session that was
+ * closed while the batch ran, it is a merge into that session's file.
+ */
+function recordClipRender(
+  projectId: string,
+  clipId: string,
+  record: RenderRecord,
+): void {
+  if (!clipId) return;
+  const store = useProjectStore.getState();
+  if (store.project?.id === projectId) {
+    store.recordRender(clipId, record);
+    return;
+  }
+  // The session is not open: merge the result into its stored state.
+  void projectStorage.mergeInto(projectId, (state) => {
+    if (!state.clips.some((clip) => clip.id === clipId)) return state;
+    return {
+      ...state,
+      renders: { ...(state.renders ?? {}), [clipId]: record },
+    };
+  });
+}
+
+async function toRenderInserts(
   inserts: MediaInsert[],
   clipDuration: number,
-): RenderInsert[] {
+  sessionId: string | null,
+): Promise<RenderInsert[]> {
   const valid: RenderInsert[] = [];
   const limit = Math.max(0, clipDuration);
   for (const item of inserts) {
@@ -118,8 +150,12 @@ function toRenderInserts(
     if (!Number.isFinite(start) || !Number.isFinite(end) || end - start < 0.05) {
       continue;
     }
+    // The sidecar reads the file from disk, so a session-owned asset is handed
+    // over as an absolute path (the sidecar contract is unchanged).
+    const absolute = await resolveInsertPath(sessionId, item.path);
+    if (!absolute) continue;
     valid.push({
-      path: item.path,
+      path: absolute,
       kind: item.kind,
       start,
       end,
@@ -146,7 +182,7 @@ let fallbackToastKeyRef: string | null = null;
 interface RenderState {
   job: RenderJobState;
   /** Validate the project and start a `/render-batch` stream (no-op guards toast). */
-  startRender: () => void;
+  startRender: () => Promise<void>;
   /** Abort the active stream; the batch stops inside the sidecar. */
   cancelRender: () => void;
 }
@@ -154,7 +190,7 @@ interface RenderState {
 export const useRenderStore = create<RenderState>()((set) => ({
   job: IDLE_RENDER_JOB,
 
-  startRender: () => {
+  startRender: async () => {
     const current = useProjectStore.getState().project;
     if (!current) return;
 
@@ -213,7 +249,9 @@ export const useRenderStore = create<RenderState>()((set) => ({
       ),
     );
     const transcriptSegments = current.transcript?.segments ?? [];
-    const renderClips = approvedClips.map((clip) => {
+    /** Cues seeded for clips the editor never opened in Step 3. */
+    const seededTracks: Record<string, SubtitleCue[]> = {};
+    const renderClips = await Promise.all(approvedClips.map(async (clip) => {
       // Seed clips that were never opened in Step 3 so exported videos never
       // lose subtitles just because the editor skipped inspecting a clip.
       const hasTrack = Object.prototype.hasOwnProperty.call(current.subtitles, clip.id);
@@ -234,8 +272,11 @@ export const useRenderStore = create<RenderState>()((set) => ({
         arabicMaxCharsPerLine,
       );
       skippedCues += skipped;
+      // The seeded cues are stored unwrapped: the wrapping is a render-time
+      // concern, so the session keeps the same cues the editor would see.
+      if (!hasTrack && rawCues.length > 0) seededTracks[clip.id] = rawCues;
       const rawInserts = current.inserts?.[clip.id] ?? [];
-      const renderInserts = toRenderInserts(rawInserts, clip.end - clip.start);
+      const renderInserts = await toRenderInserts(rawInserts, clip.end - clip.start, current.id);
       return {
         start: clip.start,
         end: clip.end,
@@ -243,7 +284,14 @@ export const useRenderStore = create<RenderState>()((set) => ({
         subtitles: cues,
         ...(renderInserts.length > 0 ? { inserts: renderInserts } : {}),
       };
-    });
+    }));
+
+    // The seeded cues are written back through the store, so the session
+    // keeps the subtitles it just exported instead of rebuilding them on
+    // every render (audit B7).
+    if (Object.keys(seededTracks).length > 0) {
+      useProjectStore.getState().setSubtitlesBatch(seededTracks);
+    }
 
     const outputDir =
       current.export.outputDir?.trim() || defaultOutputDirectory(current.sourcePath);
@@ -376,6 +424,14 @@ export const useRenderStore = create<RenderState>()((set) => ({
             },
           };
         });
+        recordClipRender(current.id, approvedClips[index]?.id ?? "", {
+          status: "done",
+          renderedAt: Date.now(),
+          outputPath: event.outputPath ?? null,
+          srtPath: event.srtPath ?? null,
+          encoder: event.encoder ?? null,
+          detail: null,
+        });
         return;
       }
 
@@ -394,6 +450,14 @@ export const useRenderStore = create<RenderState>()((set) => ({
               failed: clips.filter((clip) => clip.status === "error").length,
             },
           };
+        });
+        recordClipRender(current.id, approvedClips[index]?.id ?? "", {
+          status: "error",
+          renderedAt: Date.now(),
+          outputPath: null,
+          srtPath: null,
+          encoder: null,
+          detail: event.detail ?? "Unknown rendering error",
         });
         toast.error("Clip failed to render", {
           description: event.detail ?? "Unknown rendering error",

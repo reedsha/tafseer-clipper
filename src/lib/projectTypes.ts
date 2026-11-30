@@ -73,6 +73,12 @@ export interface ProjectClip {
   speechEnd: number;
   approved: boolean;
   createdAt: number;
+  /**
+   * The clip was saved before the speech bounds were stored separately, so its
+   * bounds are the padded ones. Re-padding it would shrink it twice, so the
+   * cut buffer leaves it alone (audit B11).
+   */
+  legacyBounds?: boolean;
 }
 
 export interface SubtitleCue {
@@ -191,6 +197,29 @@ export interface ProjectStyle {
   lineHeightPad?: number;
 }
 
+/** What happened to one clip in the last render attempt. */
+export interface RenderRecord {
+  status: "done" | "error";
+  renderedAt: number;
+  outputPath: string | null;
+  srtPath: string | null;
+  /** The encoder that produced the file, for diagnostics only. */
+  encoder: string | null;
+  detail: string | null;
+}
+
+/**
+ * What produced this session. Informational only: it records what ran, never
+ * what should run. A re-run uses the current engine by design.
+ */
+export interface ProjectProvenance {
+  transcription?: { mode: string; model: string | null };
+  analysis?: { mode: string; model: string | null };
+  decisionSlot?: { model: string | null; format: string | null };
+  stylePresetId?: string | null;
+  promptPresetId?: string | null;
+}
+
 export interface ProjectData {
   /** `.tafseer` schema version for forward/backward compatibility. */
   schemaVersion: 1;
@@ -252,6 +281,16 @@ export interface ProjectData {
    * older saves, which then follow the global defaults.
    */
   config?: ProjectConfig;
+  /**
+   * What produced this session: the transcription and analysis engines that
+   * ran, and the presets in use. Informational only.
+   */
+  provenance?: ProjectProvenance;
+  /**
+   * The last render of each clip, keyed by clip id. Kept in the gate so the
+   * export screen can show what was produced and where.
+   */
+  renders?: Record<string, RenderRecord>;
 }
 
 export interface RecentProject {

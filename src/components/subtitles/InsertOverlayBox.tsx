@@ -1,6 +1,5 @@
 import {
   useEffect,
-  useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
@@ -10,7 +9,9 @@ import { cn } from "cn";
 import { computeRectDrag, type RectHandle } from "@/lib/insertTiming";
 import { toMediaSrc } from "@/lib/media";
 import type { InsertRect, MediaInsert } from "@/lib/projectTypes";
+import { resolveInsertPath } from "@/lib/sessionAssets";
 import { clamp } from "@/lib/subtitleTiming";
+import { useProjectStore } from "@/store/projectStore";
 
 export interface InsertOverlayBoxProps {
   insert: MediaInsert;
@@ -69,7 +70,21 @@ export function InsertOverlayBox({
   const [drag, setDrag] = useState<BoxDragState | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
 
-  const src = useMemo(() => toMediaSrc(insert.path), [insert.path]);
+  // A relative path (`assets/<name>`) belongs to the session folder, so it is
+  // resolved against it before it can be previewed.
+  const [src, setSrc] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const sessionId = useProjectStore.getState().project?.id ?? null;
+      const absolute = await resolveInsertPath(sessionId, insert.path);
+      if (cancelled) return;
+      setSrc(toMediaSrc(absolute));
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [insert.path]);
 
   useEffect(() => {
     commitRef.current = onCommitRect;

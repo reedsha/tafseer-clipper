@@ -10,6 +10,8 @@ import {
   type ProjectClip,
   type ProjectConfig,
   type ProjectData,
+  type ProjectProvenance,
+  type RenderRecord,
   type ProjectExportSettings,
   type ProjectMode,
   type RecentProject,
@@ -84,6 +86,14 @@ export interface ProjectState {
    * and never changes the global defaults.
    */
   updateProjectConfig: (patch: Partial<ProjectConfig>) => void;
+  /**
+   * Record what a render produced for one clip. The history lives in the
+   * session, so it survives a restart and shows up when the session is
+   * reopened.
+   */
+  recordRender: (clipId: string, record: RenderRecord) => void;
+  /** Record which engines produced this session. Informational only. */
+  recordProvenance: (provenance: Partial<ProjectProvenance>) => void;
   setProjectMode: (
     mode: ProjectMode,
     options?: {
@@ -529,6 +539,30 @@ export const useProjectStore = create<ProjectState>()(
           };
         }),
 
+      recordRender: (clipId, record) =>
+        set((state) => {
+          const project = state.project;
+          if (!project) return {};
+          return {
+            project: touch(project, {
+              renders: { ...(project.renders ?? {}), [clipId]: record },
+            }),
+            dirty: true,
+          };
+        }),
+
+      recordProvenance: (provenance) =>
+        set((state) => {
+          const project = state.project;
+          if (!project) return {};
+          return {
+            project: touch(project, {
+              provenance: { ...(project.provenance ?? {}), ...provenance },
+            }),
+            dirty: true,
+          };
+        }),
+
       setProjectMode: (mode, options) =>
         set((state) => {
           const project = state.project;
@@ -823,9 +857,16 @@ export const useProjectStore = create<ProjectState>()(
       setInserts: (clipId, inserts) =>
         set((state) => {
           if (!state.project) return {};
+          // In the desktop app the session owns its media, so a `blob:`/`data:`
+          // URL is refused here rather than written into a session that could
+          // never show the insert again (audit B1). The browser build has no
+          // session folder, so a page-scoped URL is all it can offer.
+          const usable = isDesktopRuntime()
+            ? inserts.filter((insert) => !/^(blob:|data:)/i.test(insert.path.trim()))
+            : inserts;
           return {
             project: touch(state.project, {
-              inserts: { ...(state.project.inserts ?? {}), [clipId]: inserts },
+              inserts: { ...(state.project.inserts ?? {}), [clipId]: usable },
             }),
             dirty: true,
           };

@@ -371,6 +371,11 @@ export interface InsertMediaPick {
   path: string;
   name: string;
   kind: InsertKind;
+  /**
+   * The picked file itself, when the platform gave one. The session copies it
+   * into its own `assets/` folder, so the session stays self-contained.
+   */
+  file?: File;
 }
 
 function fileNameFromPath(path: string): string {
@@ -407,6 +412,7 @@ function pickFromBrowserFile(file: File): InsertMediaPick | null {
     path: path ?? URL.createObjectURL(file),
     name: file.name || (kind === "image" ? "image.png" : "video.mp4"),
     kind,
+    file,
   };
 }
 
