@@ -799,7 +799,7 @@ export function Step4Export() {
                     variant="ghost"
                     size="xs"
                     className="h-5 text-destructive"
-                    onClick={() => void refreshHealth()}
+                    onClick={() => void refreshHealth({ force: true, restartIfStopped: true })}
                   >
                     Retry
                   </Button>

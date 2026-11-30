@@ -39,28 +39,14 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
-import httpx
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
-from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import UploadFile as StarletteUploadFile
-
 import config
-from services import accel
-from services.cancel import JobCancelled
-
-# Register the optional GPU acceleration pack (TAFSEER_CUDA_DIR) before any
-# module can import ctranslate2/faster-whisper, which load the CUDA DLLs.
-accel.activate_runtime_dirs()
-
-from services import analyzer, decision, quran, recitation, renderer, subtitle_gen, transcriber  # noqa: E402
-from services import verify as verify_service  # noqa: E402
 
 # --------------------------------------------------------------------------- #
 # Logging: console + rotating file under the user data directory
 # --------------------------------------------------------------------------- #
+# Initialize file logging BEFORE importing third-party packages or services so
+# startup timing, CUDA DLL registration and any import-time failure are always
+# recorded in logs/sidecar.log (packaged builds have no visible console).
 LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
 #: 5 MB x 5 files keeps the last ~25 MB of sidecar history for field support.
 LOG_MAX_BYTES = 5 * 1024 * 1024
@@ -86,11 +72,25 @@ def _setup_logging() -> Path | None:
     root.setLevel(_log_level())
     formatter = logging.Formatter(LOG_FORMAT)
 
-    console = logging.StreamHandler()
-    console.setFormatter(formatter)
-    root.addHandler(console)
+    if not any(getattr(h, "_tafseer_console", False) for h in root.handlers):
+        console = logging.StreamHandler()
+        console.setFormatter(formatter)
+        console._tafseer_console = True  # type: ignore[attr-defined]
+        root.addHandler(console)
 
     log_file = config.log_dir() / config.LOG_FILE_NAME
+    existing_file = next(
+        (
+            Path(getattr(h, "baseFilename", ""))
+            for h in root.handlers
+            if isinstance(h, RotatingFileHandler)
+            and getattr(h, "_tafseer_file", False)
+        ),
+        None,
+    )
+    if existing_file is not None:
+        return existing_file
+
     try:
         log_file.parent.mkdir(parents=True, exist_ok=True)
         handler = RotatingFileHandler(
@@ -103,6 +103,7 @@ def _setup_logging() -> Path | None:
         root.warning("File logging disabled (%s): %s", log_file, exc)
         return None
     handler.setFormatter(formatter)
+    handler._tafseer_file = True  # type: ignore[attr-defined]
     root.addHandler(handler)
     return log_file
 
@@ -115,6 +116,42 @@ if _LOG_FILE is not None:
         _LOG_FILE,
         logging.getLevelName(logging.getLogger().level),
     )
+
+try:
+    import httpx  # noqa: E402
+    from fastapi import FastAPI, HTTPException, Request  # noqa: E402
+    from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+    from fastapi.responses import JSONResponse, StreamingResponse  # noqa: E402
+    from pydantic import (  # noqa: E402
+        BaseModel,
+        Field,
+        ValidationError,
+        field_validator,
+        model_validator,
+    )
+    from starlette.concurrency import run_in_threadpool  # noqa: E402
+    from starlette.datastructures import UploadFile as StarletteUploadFile  # noqa: E402
+
+    from services import accel  # noqa: E402
+    from services.cancel import JobCancelled  # noqa: E402
+
+    # Register the optional GPU acceleration pack (TAFSEER_CUDA_DIR) before any
+    # module can import ctranslate2/faster-whisper, which load the CUDA DLLs.
+    accel.activate_runtime_dirs()
+
+    from services import (  # noqa: E402
+        analyzer,
+        decision,
+        quran,
+        recitation,
+        renderer,
+        subtitle_gen,
+        transcriber,
+    )
+    from services import verify as verify_service  # noqa: E402
+except Exception:
+    logger.exception("Sidecar failed during startup imports")
+    raise
 
 
 # --------------------------------------------------------------------------- #

@@ -17,6 +17,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { loadImportedFonts } from "@/lib/fonts";
 import { L } from "@/lib/i18n";
 import { isDesktopRuntime } from "@/lib/projectFile";
+import { startDesktopSidecarSync } from "@/lib/sidecar";
 import { startStartupUpdateCheck } from "@/lib/updater";
 import { cn } from "cn";
 import { Step1Ingest } from "@/steps/Step1Ingest";
@@ -113,12 +114,16 @@ export default function App() {
       }
     };
 
+    const stopSidecarSync = startDesktopSidecarSync((shell) => {
+      useSettingsStore.getState().syncShellSidecarStatus(shell);
+    });
     void refreshHealth().then(() => {
       scheduleNext(delayMs);
     });
     document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
       disposed = true;
+      stopSidecarSync();
       clearPoll();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };

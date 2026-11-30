@@ -860,7 +860,7 @@ function EngineSection() {
               variant="ghost"
               size="icon-xs"
               aria-label="Refresh engine status"
-              onClick={() => void refreshHealth()}
+              onClick={() => void refreshHealth({ force: true, restartIfStopped: true })}
             >
               <RefreshCw
                 className={cn("size-3.5", sidecar.status === "checking" && "animate-spin")}

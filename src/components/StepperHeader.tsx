@@ -19,6 +19,7 @@ import {
 import { describeAcceleration } from "@/lib/acceleration";
 import { useAppVersion } from "@/lib/appVersion";
 import { isSubtitleOnlyProject, STEP_LABELS, type WizardStep } from "@/lib/projectTypes";
+import { useSidecarShellStatus } from "@/lib/sidecar";
 import { useAiActivityStore } from "@/store/aiActivityStore";
 import { useProjectStore } from "@/store/projectStore";
 import { useRenderStore } from "@/store/renderStore";
@@ -70,6 +71,7 @@ export function StepperHeader() {
   const aiEntries = useAiActivityStore((state) => state.entries);
 
   const sidecar = useSettingsStore((state) => state.sidecar);
+  const shellStatus = useSidecarShellStatus();
   /** Vendor-neutral acceleration state for the engine status tooltip. */
   const acceleration = describeAcceleration(sidecar.health);
   /** The installed app's version; the sidecar can lag behind after an update. */
@@ -263,7 +265,9 @@ export function StepperHeader() {
               variant="ghost"
               size="sm"
               aria-label={SIDECAR_STATUS_LABEL[sidecar.status]}
-              onClick={() => void useSettingsStore.getState().refreshHealth()}
+              onClick={() =>
+                void useSettingsStore.getState().refreshHealth({ restartIfStopped: true })
+              }
               className="h-auto gap-1.5 px-2 py-1 text-[11px] font-normal text-muted-foreground hover:text-foreground"
             >
               <SidecarStatusDot status={sidecar.status} />
@@ -283,6 +287,10 @@ export function StepperHeader() {
                 ) : null}
                 <span>{acceleration.label}</span>
               </span>
+            ) : sidecar.status === "checking" && shellStatus?.phase === "starting" ? (
+              L(
+                "Starting the processing engine… First launch after an update can take longer while Windows checks the files.",
+              )
             ) : (
               (sidecar.error ?? L("Click to check the processing engine again."))
             )}

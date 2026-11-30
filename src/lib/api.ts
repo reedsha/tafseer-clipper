@@ -13,11 +13,20 @@ declare global {
      * `backend.exe`. Absent when the app runs in a plain browser.
      */
     __TAFSEER_SIDECAR_URL__?: string;
+    /**
+     * True while the desktop shell is still waiting for `backend.exe` to
+     * announce its ephemeral port (`TAFSEER_SIDECAR_READY`). Absent in browser
+     * builds.
+     */
+    __TAFSEER_SIDECAR_PENDING__?: boolean;
   }
 }
 
 /** Documented default port used when neither override is present. */
 const DEFAULT_SIDECAR_URL = "http://127.0.0.1:8008";
+
+let runtimeSidecarUrl: string | null = null;
+let runtimeBootPending: boolean | null = null;
 
 function normalizeSidecarUrl(candidate: unknown): string | null {
   if (typeof candidate !== "string") return null;
@@ -25,21 +34,59 @@ function normalizeSidecarUrl(candidate: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function viteSidecarUrl(): string | null {
+  const env = (import.meta as { env?: { VITE_SIDECAR_URL?: unknown } }).env;
+  return normalizeSidecarUrl(env?.VITE_SIDECAR_URL);
+}
+
 /**
  * Resolve the sidecar base URL, first non-empty value wins:
  * 1. `VITE_SIDECAR_URL` — build-time env override.
- * 2. `window.__TAFSEER_SIDECAR_URL__` — runtime URL injected by the Tauri shell
- *    (dynamic port negotiation, see `src-tauri/src/lib.rs`).
- * 3. `http://127.0.0.1:8008` — the documented default port.
+ * 2. Runtime URL delivered by the Tauri shell (`sidecar://status`).
+ * 3. `window.__TAFSEER_SIDECAR_URL__` — boot URL injected by the Tauri shell
+ *    (dynamic port negotiation, see `src-tauri/src/sidecar.rs`).
+ * 4. `http://127.0.0.1:8008` — the documented default port.
  */
 function resolveSidecarUrl(): string {
-  const fromEnv = normalizeSidecarUrl(import.meta.env.VITE_SIDECAR_URL);
+  const fromEnv = viteSidecarUrl();
   if (fromEnv) return fromEnv;
+  if (runtimeSidecarUrl) return runtimeSidecarUrl;
   const fromShell =
     typeof window === "undefined"
       ? null
       : normalizeSidecarUrl(window.__TAFSEER_SIDECAR_URL__);
   return fromShell ?? DEFAULT_SIDECAR_URL;
+}
+
+export function setSidecarUrl(url: string | null): void {
+  const normalized = normalizeSidecarUrl(url);
+  runtimeSidecarUrl = normalized;
+  if (normalized) runtimeBootPending = false;
+  if (typeof window !== "undefined") {
+    if (normalized) {
+      window.__TAFSEER_SIDECAR_URL__ = normalized;
+      window.__TAFSEER_SIDECAR_PENDING__ = false;
+    } else {
+      delete window.__TAFSEER_SIDECAR_URL__;
+    }
+  }
+}
+
+export function setSidecarBootPending(pending: boolean): void {
+  runtimeBootPending = pending;
+  if (typeof window !== "undefined") {
+    window.__TAFSEER_SIDECAR_PENDING__ = pending;
+  }
+}
+
+export function isSidecarBootPending(): boolean {
+  if (viteSidecarUrl()) return false;
+  if (runtimeSidecarUrl) return false;
+  if (typeof window !== "undefined" && normalizeSidecarUrl(window.__TAFSEER_SIDECAR_URL__)) {
+    return false;
+  }
+  if (runtimeBootPending !== null) return runtimeBootPending;
+  return typeof window !== "undefined" && window.__TAFSEER_SIDECAR_PENDING__ === true;
 }
 
 export function getSidecarUrl(): string {

@@ -12,6 +12,11 @@ import { getHealth, getSidecarUrl, type HealthResponse } from "@/lib/api";
 import { getAppVersion } from "@/lib/appVersion";
 import { isTauriRuntime } from "@/lib/media";
 import { sessionStoreRoot } from "@/lib/projectStorage";
+import {
+  fetchSidecarShellStatus,
+  getSidecarShellStatus,
+  type SidecarShellStatus,
+} from "@/lib/sidecar";
 import { getUpdaterStatus } from "@/lib/updater";
 import { useAiActivityStore } from "@/store/aiActivityStore";
 import type { AiActivityEntry } from "@/lib/aiActivity";
@@ -36,9 +41,10 @@ export interface DiagnosticsBundle {
     language: string;
   };
   sidecar: {
-    url: string;
+    url: string | null;
     status: string;
     error: string | null;
+    shell: SidecarShellStatus | null;
     health: HealthResponse | null;
   };
   paths: {
@@ -46,6 +52,8 @@ export interface DiagnosticsBundle {
     fonts_dir: string | null;
     /** Managed session store; the user cannot choose this folder. */
     session_store: string | null;
+    sidecar_log: string | null;
+    shell_log: string | null;
   };
   storage: {
     last_autosave_error: string | null;
@@ -63,9 +71,12 @@ function describeError(error: unknown): string {
 
 /** Build the JSON diagnostics bundle (pretty-printed for a support report). */
 export async function buildDiagnostics(input: DiagnosticsInput): Promise<string> {
+  const shell = (await fetchSidecarShellStatus()) ?? getSidecarShellStatus();
   let health = input.health;
-  let sidecarError = input.sidecarError;
-  if (!health) {
+  let sidecarError = input.sidecarError ?? shell?.error ?? null;
+  const shouldProbeHealth =
+    !health && (!shell || shell.phase === "ready" || shell.phase === "missing");
+  if (shouldProbeHealth) {
     try {
       health = await getHealth();
     } catch (error) {
@@ -74,6 +85,7 @@ export async function buildDiagnostics(input: DiagnosticsInput): Promise<string>
   }
 
   const appVersion = await getAppVersion();
+  const sidecarUrl = shell ? shell.url : getSidecarUrl();
 
   const bundle: DiagnosticsBundle = {
     generatedAt: new Date().toISOString(),
@@ -89,15 +101,18 @@ export async function buildDiagnostics(input: DiagnosticsInput): Promise<string>
       language: typeof navigator === "undefined" ? "unknown" : navigator.language,
     },
     sidecar: {
-      url: getSidecarUrl(),
+      url: sidecarUrl,
       status: input.sidecarStatus,
       error: sidecarError,
+      shell,
       health,
     },
     paths: {
       work_dir: health?.work_dir ?? null,
       fonts_dir: health?.fonts_dir ?? null,
       session_store: await sessionStoreRoot(),
+      sidecar_log: shell?.logPath ?? null,
+      shell_log: shell?.shellLogPath ?? null,
     },
     storage: {
       last_autosave_error: input.lastAutosaveError,

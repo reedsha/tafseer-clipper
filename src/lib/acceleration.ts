@@ -35,7 +35,8 @@ const DEFAULT_MANIFEST_URL =
   "https://github.com/reedsha/tafseer-clipper/releases/latest/download/accel-manifest.json";
 
 function resolveManifestUrl(): string {
-  const fromEnv = import.meta.env.VITE_ACCEL_PACK_MANIFEST_URL;
+  const env = (import.meta as { env?: { VITE_ACCEL_PACK_MANIFEST_URL?: unknown } }).env;
+  const fromEnv = env?.VITE_ACCEL_PACK_MANIFEST_URL;
   if (typeof fromEnv === "string" && fromEnv.trim()) return fromEnv.trim();
   return DEFAULT_MANIFEST_URL;
 }

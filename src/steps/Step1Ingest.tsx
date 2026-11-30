@@ -1070,7 +1070,9 @@ export function Step1Ingest() {
                             variant="ghost"
                             size="xs"
                             className="h-5 text-destructive"
-                            onClick={() => void refreshHealth()}
+                            onClick={() =>
+                              void refreshHealth({ force: true, restartIfStopped: true })
+                            }
                           >
                             {t("common.retry")}
                           </Button>
