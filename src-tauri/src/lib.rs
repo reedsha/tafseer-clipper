@@ -12,52 +12,26 @@ mod job_object;
 mod secrets;
 mod session_bundle;
 mod session_store;
+mod sidecar;
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_fs::FsExt;
-use tauri_plugin_shell::process::{CommandChild, CommandEvent};
-use tauri_plugin_shell::ShellExt;
+
+use sidecar::sidecar_paths;
 
 /// Window label declared in `tauri.conf.json` and targeted by the capability.
 const MAIN_WINDOW_LABEL: &str = "main";
 
-/// Folder inside the app's resource directory holding the PyInstaller onedir
-/// sidecar. `tauri.conf.json` maps the `build/sidecar/backend/` staging folder
-/// here, and the NSIS installer lays it out as `<install>\backend\`.
-const SIDECAR_RESOURCE_DIR: &str = "backend";
-
-#[cfg(windows)]
-const SIDECAR_EXE: &str = "backend.exe";
-#[cfg(not(windows))]
-const SIDECAR_EXE: &str = "backend";
-
-/// Port used when the sidecar cannot be spawned (for example a dev run where
-/// the sidecar folder was not staged) so a manually started backend still
-/// answers.
-const FALLBACK_SIDECAR_PORT: u16 = 8008;
-
-/// How long the shell waits for the sidecar's stdout handshake.
-///
-/// A frozen onedir build has to unpack and import torch/whisper, and antivirus
-/// can scan it on first launch. The old 10 s limit expired while the sidecar was
-/// already listening on its own port, so the renderer was pointed at 8008 and
-/// reported "Engine not responding". The E2E handshake test allows 30 s; match it.
-const SIDECAR_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Process-wide handle to the spawned sidecar and the tray that keeps it alive
+/// Process-wide handle to the managed sidecar and the tray that keeps it alive
 /// while the window is hidden.
-struct SidecarState {
-    /// `None` when spawning failed; the renderer then talks to the fallback port.
-    child: Mutex<Option<CommandChild>>,
-    /// Win32 Job Object owning the sidecar tree (`KILL_ON_JOB_CLOSE` on drop).
-    job_object: Mutex<Option<job_object::SidecarJobObject>>,
+pub(crate) struct SidecarState {
+    pub(crate) sidecar: sidecar::SidecarManager,
     /// Kept so `set_running_jobs` can refresh the tooltip.
     tray: Mutex<Option<TrayIcon>>,
     /// Number of tasks the renderer reports as running; drives the close dialog
@@ -66,14 +40,6 @@ struct SidecarState {
     /// Number of session saves the renderer reports as in flight; a close
     /// request waits for them the same way it waits for running tasks.
     pending_saves: AtomicUsize,
-}
-
-/// Writable, user-scoped directories handed to `backend.exe` through the
-/// environment. Keeping them under `%LOCALAPPDATA%` means imported fonts and
-/// job files survive reinstalls and are writable in packaged builds.
-struct SidecarPaths {
-    fonts_dir: PathBuf,
-    work_dir: PathBuf,
 }
 
 /// Resolve the base data directory, preferring the Windows `%LOCALAPPDATA%`
@@ -85,202 +51,12 @@ pub(crate) fn local_app_data_dir(app: &tauri::AppHandle) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn sidecar_paths(app: &tauri::AppHandle) -> SidecarPaths {
-    let root = local_app_data_dir(app).join("Tafseer Clipper");
-    SidecarPaths {
-        fonts_dir: root.join("fonts"),
-        work_dir: root.join("work"),
-    }
-}
-
-/// The renderer reads `window.__TAFSEER_SIDECAR_URL__` while its modules
-/// evaluate, so the value is injected as a webview initialization script that
-/// runs before any page script.
-fn initialization_script(sidecar_url: &str) -> String {
-    let url = serde_json::to_string(sidecar_url)
-        .unwrap_or_else(|_| format!("\"http://127.0.0.1:{FALLBACK_SIDECAR_PORT}\""));
-    format!("window.__TAFSEER_SIDECAR_URL__ = {url};\n")
-}
-
-/// Resolve the bundled onedir sidecar at
-/// `resource_dir()/backend/backend.exe`.
-///
-/// The NSIS installer puts resources next to the app executable, and
-/// `tauri-build` copies the same folder next to `target/<profile>` so
-/// `cargo run` / `tauri dev` resolve it the same way.  Returns `None` (never
-/// panics) when the folder was not staged, so the shell can fall back to a
-/// manually launched backend on `FALLBACK_SIDECAR_PORT`.
-fn sidecar_executable(app: &tauri::AppHandle) -> Option<PathBuf> {
-    let resource_dir = match app.path().resource_dir() {
-        Ok(dir) => dir,
-        Err(error) => {
-            eprintln!("[tafseer] could not resolve the resource directory ({error})");
-            return None;
-        }
-    };
-    let candidate = resource_dir
-        .join(SIDECAR_RESOURCE_DIR)
-        .join(SIDECAR_EXE);
-    if candidate.is_file() {
-        Some(candidate)
-    } else {
-        eprintln!(
-            "[tafseer] sidecar not found at {} (run scripts/build-release.ps1 \
-             -SkipSigning, or pass -SkipSidecar to reuse the staged build)",
-            candidate.display()
-        );
-        None
-    }
-}
-
-/// Spawn `backend.exe` with an ephemeral port negotiated over stdout.
-/// Returns the child handle and the negotiated port (if the handshake succeeded)
-/// so the caller can inject the sidecar URL. Never panics.
-fn spawn_sidecar(
-    app: &tauri::AppHandle,
-    paths: &SidecarPaths,
-    cuda_dir: Option<&Path>,
-) -> (Option<CommandChild>, Option<job_object::SidecarJobObject>, Option<u16>) {
-    let Some(executable) = sidecar_executable(app) else {
-        eprintln!(
-            "[tafseer] falling back to 127.0.0.1:{FALLBACK_SIDECAR_PORT}"
-        );
-        return (None, None, None);
-    };
-    let command = app.shell().command(&executable);
-
-    let mut command = command
-        .env("TAFSEER_HOST", "127.0.0.1")
-        .env("TAFSEER_PORT", "0")
-        // The sidecar watches this PID and exits if the shell dies without
-        // running its shutdown handler (crash / Task Manager "End task").
-        .env("TAFSEER_PARENT_PID", std::process::id().to_string())
-        .env("TAFSEER_FONTS_DIR", paths.fonts_dir.as_os_str())
-        .env("TAFSEER_WORK_DIR", paths.work_dir.as_os_str())
-        // Kill the whole job object on Windows so FFmpeg/Whisper children die too.
-        .set_process_group(true)
-        .kill_on_drop(true);
-
-    // Optional GPU acceleration pack: the sidecar registers this directory for
-    // DLL loading. Without it the sidecar falls back to CPU (always available).
-    if let Some(dir) = cuda_dir {
-        command = command.env("TAFSEER_CUDA_DIR", dir.as_os_str());
-    }
-
-    match command.spawn() {
-        Ok((mut events, child)) => {
-            let job = job_object::SidecarJobObject::create();
-            if let Some(ref job_obj) = job {
-                if !job_obj.assign_pid(child.pid()) {
-                    eprintln!(
-                        "[tafseer] warning: could not attach backend.exe (pid {}) to job object",
-                        child.pid()
-                    );
-                }
-            }
-            // Read the stdout handshake (TAFSEER_SIDECAR_READY:port=XXXXX) with
-            // a 30s timeout before draining the rest of the pipes.
-            let (tx, rx) = mpsc::channel::<Option<u16>>();
-            let tx_clone = tx.clone();
-            tauri::async_runtime::spawn(async move {
-                let mut port: Option<u16> = None;
-                let deadline = Instant::now() + SIDECAR_HANDSHAKE_TIMEOUT;
-                loop {
-                    if port.is_some() || Instant::now() >= deadline {
-                        break;
-                    }
-                    // Poll with a short timeout by awaiting recv with a timeout.
-                    let recv = tokio::time::timeout(Duration::from_millis(200), events.recv()).await;
-                    match recv {
-                        Ok(Some(CommandEvent::Stdout(line))) => {
-                            let text = String::from_utf8_lossy(&line);
-                            eprintln!("[backend] {}", text.trim_end());
-                            for raw_line in text.lines() {
-                                if let Some(rest) = raw_line
-                                    .trim()
-                                    .strip_prefix("TAFSEER_SIDECAR_READY:port=")
-                                {
-                                    if let Ok(p) = rest.trim().parse::<u16>() {
-                                        port = Some(p);
-                                    }
-                                }
-                            }
-                        }
-                        Ok(Some(CommandEvent::Stderr(line))) => {
-                            eprintln!("[backend] {}", String::from_utf8_lossy(&line).trim_end());
-                        }
-                        Ok(Some(CommandEvent::Error(error))) => {
-                            eprintln!("[backend] {error}");
-                        }
-                        Ok(Some(CommandEvent::Terminated(payload))) => {
-                            eprintln!("[backend] exited (code: {:?})", payload.code);
-                            break;
-                        }
-                        Ok(Some(_)) => {}
-                        Ok(None) => break,
-                        Err(_) => {} // timeout, loop again
-                    }
-                }
-                let _ = tx_clone.send(port);
-                // Continue draining so the child never blocks on a full pipe.
-                while let Some(event) = events.recv().await {
-                    match event {
-                        CommandEvent::Stdout(line) => {
-                            eprintln!("[backend] {}", String::from_utf8_lossy(&line).trim_end());
-                        }
-                        CommandEvent::Stderr(line) => {
-                            eprintln!("[backend] {}", String::from_utf8_lossy(&line).trim_end());
-                        }
-                        CommandEvent::Error(error) => eprintln!("[backend] {error}"),
-                        CommandEvent::Terminated(payload) => {
-                            eprintln!("[backend] exited (code: {:?})", payload.code);
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-            });
-            let port = rx
-                .recv_timeout(SIDECAR_HANDSHAKE_TIMEOUT + Duration::from_secs(1))
-                .ok()
-                .flatten();
-            (Some(child), job, port)
-        }
-        Err(error) => {
-            eprintln!(
-                "[tafseer] could not start {} ({error}); \
-                 falling back to 127.0.0.1:{FALLBACK_SIDECAR_PORT}",
-                executable.display()
-            );
-            (None, None, None)
-        }
-    }
-}
-
 /// Terminate the sidecar once, if it is still running. Idempotent.
 fn stop_sidecar(app: &tauri::AppHandle) {
     let Some(state) = app.try_state::<SidecarState>() else {
         return;
     };
-    let child = state
-        .child
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
-    if let Some(child) = child {
-        let pid = child.pid();
-        match child.kill() {
-            Ok(()) => eprintln!("[tafseer] stopped backend.exe (pid {pid})"),
-            Err(error) => eprintln!("[tafseer] failed to stop backend.exe (pid {pid}): {error}"),
-        }
-    }
-    // Dropping the Job Object handle closes the final reference and tears down
-    // any lingering FFmpeg/worker child processes in the sidecar tree.
-    let _ = state
-        .job_object
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
+    state.sidecar.stop();
 }
 
 /// Bring the main window back from the tray.
@@ -898,6 +674,21 @@ fn minimize_to_tray(app: tauri::AppHandle) {
     }
 }
 
+/// Renderer → shell: snapshot of the managed Python sidecar startup/lifecycle.
+#[tauri::command]
+fn sidecar_status(app: tauri::AppHandle) -> Option<sidecar::SidecarSnapshot> {
+    app.try_state::<SidecarState>()
+        .map(|state| state.sidecar.snapshot())
+}
+
+/// Renderer → shell: respawn the sidecar if it stopped or timed out. Never
+/// disturbs a sidecar that is still starting or healthy.
+#[tauri::command]
+fn restart_sidecar(app: tauri::AppHandle) -> Option<sidecar::SidecarSnapshot> {
+    app.try_state::<SidecarState>()
+        .map(|state| state.sidecar.restart_if_stopped(&app))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -924,30 +715,15 @@ pub fn run() {
             set_running_jobs,
             set_pending_saves,
             quit_app,
-            minimize_to_tray
+            minimize_to_tray,
+            sidecar_status,
+            restart_sidecar
         ])
         .setup(|app| {
             let paths = sidecar_paths(app.handle());
             let _ = std::fs::create_dir_all(&paths.fonts_dir);
             let _ = std::fs::create_dir_all(&paths.work_dir);
-
-            // An installed GPU acceleration pack is handed to the sidecar as
-            // TAFSEER_CUDA_DIR; an invalid marker is ignored (CPU fallback).
-            let cuda_dir = acceleration::installed_cuda_dir(app.handle());
-            let (mut child, mut job_object, negotiated_port) =
-                spawn_sidecar(app.handle(), &paths, cuda_dir.as_deref());
-            if child.is_some() && negotiated_port.is_none() {
-                eprintln!(
-                    "[tafseer] the sidecar started but never announced its port; \
-                     stopping hung process and falling back to 127.0.0.1:{FALLBACK_SIDECAR_PORT}"
-                );
-                if let Some(hung) = child.take() {
-                    let _ = hung.kill();
-                }
-                job_object.take();
-            }
-            let port = negotiated_port.unwrap_or(FALLBACK_SIDECAR_PORT);
-            let sidecar_url = format!("http://127.0.0.1:{port}");
+            let _ = std::fs::create_dir_all(&paths.log_dir);
 
             // A tray icon is the "keep running" affordance: closing with active
             // tasks can hide the window here while the sidecar finishes them.
@@ -982,19 +758,23 @@ pub fn run() {
                 })
                 .build(app.handle())?;
 
-            // Managed before the window loads so an early `set_running_jobs`
-            // call from the renderer always finds the state.
+            // Managed before spawning the sidecar or creating the window so both
+            // the background stdout monitor and early renderer IPC calls always
+            // find `SidecarState`.
             app.manage(SidecarState {
-                child: Mutex::new(child),
-                job_object: Mutex::new(job_object),
+                sidecar: sidecar::SidecarManager::new(&paths),
                 tray: Mutex::new(Some(tray)),
                 running_jobs: AtomicUsize::new(0),
                 pending_saves: AtomicUsize::new(0),
             });
 
+            // Non-blocking startup: `backend.exe` boots in the background and
+            // announces its ephemeral port via `sidecar://status`.
+            let initial_snapshot = app.state::<SidecarState>().sidecar.start(app.handle());
+
             // The window is declared in `tauri.conf.json` with `create: false`
             // so it can be built here with the initialization script that
-            // carries the resolved sidecar URL.
+            // carries the initial sidecar state.
             let window_config = app
                 .config()
                 .app
@@ -1004,7 +784,7 @@ pub fn run() {
                 .ok_or("tauri.conf.json must declare the main window")?;
             tauri::WebviewWindowBuilder::from_config(app.handle(), &window_config)
                 .map_err(|error| format!("could not prepare the main window: {error}"))?
-                .initialization_script(initialization_script(&sidecar_url))
+                .initialization_script(sidecar::initialization_script_for_snapshot(&initial_snapshot))
                 .build()
                 .map_err(|error| format!("could not create the main webview window: {error}"))?;
 

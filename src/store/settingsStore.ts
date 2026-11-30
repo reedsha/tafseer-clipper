@@ -1,9 +1,21 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
-import { getHealth, type FontInfo, type HealthResponse } from "@/lib/api";
+import {
+  getHealth,
+  getSidecarUrl,
+  isSidecarBootPending,
+  type FontInfo,
+  type HealthResponse,
+} from "@/lib/api";
 import { unloadImportedFont } from "@/lib/fonts";
 import { isDesktopRuntime } from "@/lib/projectFile";
+import {
+  fetchSidecarShellStatus,
+  getSidecarShellStatus,
+  restartDesktopSidecar,
+  type SidecarShellStatus,
+} from "@/lib/sidecar";
 import {
   DEFAULT_ARABIC_STYLE,
   DEFAULT_THAI_STYLE,
@@ -241,7 +253,12 @@ export interface SettingsState extends SettingsData {
   importSettings: (text: string) => { ok: true } | { ok: false; error: string };
   resetSettings: () => void;
 
-  refreshHealth: (options?: { background?: boolean; force?: boolean }) => Promise<void>;
+  refreshHealth: (options?: {
+    background?: boolean;
+    force?: boolean;
+    restartIfStopped?: boolean;
+  }) => Promise<void>;
+  syncShellSidecarStatus: (shell: SidecarShellStatus | null) => void;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -683,6 +700,11 @@ function pickSettingsData(state: SettingsState): SettingsData {
 /* -------------------------------------------------------------------------- */
 
 let healthRequestInFlight = false;
+let activeHealthUrl: string | null = null;
+let pendingHealthRecheck = false;
+let pendingHealthForce = false;
+let pendingHealthRestart = false;
+let lastReadyGeneration: number | null = null;
 let cloudKeyTouched = false;
 let cloudSttKeyTouched = false;
 
@@ -693,9 +715,21 @@ let cloudSttKeyTouched = false;
    the splash up). Without this, a cold start flashes a false "Engine not
    responding" that self-heals on the next 15 s poll with no user action. */
 const BOOT_GRACE_MS = 45_000;
+const READY_GRACE_MS = 15_000;
 const BOOT_RETRY_MS = 1_500;
 let bootRetryDeadline = 0;
 let bootRetryTimer: number | null = null;
+
+function clearBootRetryTimer(): void {
+  if (bootRetryTimer !== null) {
+    window.clearTimeout(bootRetryTimer);
+    bootRetryTimer = null;
+  }
+}
+
+function isStoppedShellPhase(phase: SidecarShellStatus["phase"]): boolean {
+  return phase === "exited" || phase === "timeout" || phase === "spawn_error";
+}
 
 export const useSettingsStore = create<SettingsState>()(
   persist(
@@ -880,22 +914,173 @@ export const useSettingsStore = create<SettingsState>()(
         }
       },
 
+      syncShellSidecarStatus: (shell) => {
+        if (!shell) {
+          const status = get().sidecar.status;
+          if (!healthRequestInFlight && (status === "unknown" || status === "checking")) {
+            void get().refreshHealth();
+          }
+          return;
+        }
+
+        if (shell.phase === "starting") {
+          clearBootRetryTimer();
+          bootRetryDeadline = 0;
+          set((state) => ({
+            sidecar: {
+              ...state.sidecar,
+              status: "checking",
+              health: null,
+              error: null,
+            },
+          }));
+          return;
+        }
+
+        if (shell.phase === "ready") {
+          clearBootRetryTimer();
+          if (
+            lastReadyGeneration === shell.generation &&
+            get().sidecar.status === "online" &&
+            get().sidecar.health !== null
+          ) {
+            return;
+          }
+          lastReadyGeneration = shell.generation;
+          bootRetryDeadline = Date.now() + READY_GRACE_MS;
+          if (healthRequestInFlight) {
+            if (activeHealthUrl !== shell.url) {
+              pendingHealthRecheck = true;
+              pendingHealthForce = true;
+            }
+            return;
+          }
+          void get().refreshHealth({ force: true });
+          return;
+        }
+
+        if (shell.phase === "missing") {
+          if (get().sidecar.status === "online" && get().sidecar.health !== null) {
+            return;
+          }
+          void get().refreshHealth();
+          return;
+        }
+
+        clearBootRetryTimer();
+        bootRetryDeadline = 0;
+        set({
+          sidecar: {
+            status: "offline",
+            health: null,
+            error: shell.error ?? "The processing engine could not start.",
+            checkedAt: Date.now(),
+          },
+        });
+      },
+
       refreshHealth: async (options) => {
-        if (healthRequestInFlight) return;
+        if (healthRequestInFlight) {
+          if (options?.restartIfStopped) {
+            pendingHealthRecheck = true;
+            pendingHealthRestart = true;
+            pendingHealthForce = pendingHealthForce || options.force === true;
+          } else if (options?.force) {
+            pendingHealthRecheck = true;
+            pendingHealthForce = true;
+          }
+          return;
+        }
         healthRequestInFlight = true;
-        // Only the very first verdict (no health ever received) gets the boot
-        // grace period. Once we have answered once, an offline verdict is real.
-        const isStartup = get().sidecar.health === null && get().sidecar.checkedAt === null;
-        if (isStartup && bootRetryDeadline === 0) {
-          bootRetryDeadline = Date.now() + BOOT_GRACE_MS;
-        }
-        // A background poll (every 15 s) must not repaint the status LED as
-        // "checking" — that made the header dot flicker amber once per tick.
-        const background = options?.background === true && get().sidecar.health !== null;
-        if (!background) {
-          set((state) => ({ sidecar: { ...state.sidecar, status: "checking" } }));
-        }
+        let requestedUrl: string | null = null;
         try {
+          let shell = getSidecarShellStatus();
+          if (options?.restartIfStopped === true && isDesktopRuntime()) {
+            const liveShell = await fetchSidecarShellStatus();
+            if (liveShell) shell = liveShell;
+            if (
+              shell &&
+              (isStoppedShellPhase(shell.phase) ||
+                (shell.phase === "missing" && get().sidecar.status === "offline"))
+            ) {
+              set((state) => ({
+                sidecar: { ...state.sidecar, status: "checking", error: null },
+              }));
+              const restarted = await restartDesktopSidecar();
+              if (restarted) {
+                shell = restarted;
+                if (restarted.phase === "starting") {
+                  clearBootRetryTimer();
+                  bootRetryDeadline = 0;
+                  set((state) => ({
+                    sidecar: {
+                      ...state.sidecar,
+                      status: "checking",
+                      health: null,
+                      error: null,
+                    },
+                  }));
+                  return;
+                }
+                if (isStoppedShellPhase(restarted.phase)) {
+                  clearBootRetryTimer();
+                  bootRetryDeadline = 0;
+                  set({
+                    sidecar: {
+                      status: "offline",
+                      health: null,
+                      error: restarted.error ?? "The processing engine could not start.",
+                      checkedAt: Date.now(),
+                    },
+                  });
+                  return;
+                }
+              }
+            }
+          }
+
+          if (shell?.phase === "starting" || (!shell && isSidecarBootPending())) {
+            set((state) => ({
+              sidecar: {
+                ...state.sidecar,
+                status: "checking",
+                health: null,
+                error: null,
+              },
+            }));
+            return;
+          }
+
+          if (shell && isStoppedShellPhase(shell.phase)) {
+            clearBootRetryTimer();
+            bootRetryDeadline = 0;
+            set({
+              sidecar: {
+                status: "offline",
+                health: null,
+                error: shell.error ?? "The processing engine is not running.",
+                checkedAt: Date.now(),
+              },
+            });
+            return;
+          }
+
+          // Only the very first verdict (no health ever received) gets the boot
+          // grace period. Once we have answered once, an offline verdict is real.
+          const isStartup = get().sidecar.health === null && get().sidecar.checkedAt === null;
+          if (isStartup && bootRetryDeadline === 0) {
+            bootRetryDeadline = Date.now() + BOOT_GRACE_MS;
+          }
+          // A background poll (every 15 s) must not repaint the status LED as
+          // "checking" — that made the header dot flicker amber once per tick.
+          const background = options?.background === true && get().sidecar.health !== null;
+          if (!background) {
+            set((state) => ({ sidecar: { ...state.sidecar, status: "checking" } }));
+          }
+
+          requestedUrl = getSidecarUrl();
+          activeHealthUrl = requestedUrl;
+
           // "Check again" must actually bypass the sidecar's provider cache, and
           // the probe must use the Ollama address saved in Settings — otherwise
           // a non-default port is reported as "not found".
@@ -904,10 +1089,7 @@ export const useSettingsStore = create<SettingsState>()(
             ollamaBaseUrl: get().ollama.baseUrl,
           });
           bootRetryDeadline = 0;
-          if (bootRetryTimer !== null) {
-            window.clearTimeout(bootRetryTimer);
-            bootRetryTimer = null;
-          }
+          clearBootRetryTimer();
           set({
             sidecar: {
               status: "online",
@@ -917,10 +1099,36 @@ export const useSettingsStore = create<SettingsState>()(
             },
           });
         } catch (error) {
+          // If the shell pushed a new URL or marked the sidecar failed while
+          // this request was in flight, let the newer shell verdict stand.
+          const latestShell = getSidecarShellStatus();
+          if (latestShell?.phase === "starting") {
+            return;
+          }
+          if (latestShell && isStoppedShellPhase(latestShell.phase)) {
+            clearBootRetryTimer();
+            bootRetryDeadline = 0;
+            set({
+              sidecar: {
+                status: "offline",
+                health: null,
+                error: latestShell.error ?? "The processing engine could not start.",
+                checkedAt: Date.now(),
+              },
+            });
+            return;
+          }
+          if (requestedUrl !== null && getSidecarUrl() !== requestedUrl) {
+            pendingHealthRecheck = true;
+            pendingHealthForce = true;
+            return;
+          }
+
+          const isStartup = get().sidecar.health === null && get().sidecar.checkedAt === null;
           // Cold start: the sidecar is probably still starting up. Keep the
           // startup gate closed and retry shortly instead of publishing a
           // terminal "offline" that would self-heal seconds later anyway.
-          if (isStartup && Date.now() < bootRetryDeadline) {
+          if ((isStartup || bootRetryDeadline > 0) && Date.now() < bootRetryDeadline) {
             if (bootRetryTimer === null) {
               bootRetryTimer = window.setTimeout(() => {
                 bootRetryTimer = null;
@@ -940,6 +1148,15 @@ export const useSettingsStore = create<SettingsState>()(
           });
         } finally {
           healthRequestInFlight = false;
+          activeHealthUrl = null;
+          if (pendingHealthRecheck) {
+            const nextForce = pendingHealthForce;
+            const nextRestart = pendingHealthRestart;
+            pendingHealthRecheck = false;
+            pendingHealthForce = false;
+            pendingHealthRestart = false;
+            void get().refreshHealth({ force: nextForce, restartIfStopped: nextRestart });
+          }
         }
       },
     }),

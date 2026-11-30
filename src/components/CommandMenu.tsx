@@ -238,7 +238,7 @@ export function CommandMenu() {
   }
 
   async function handleHealthCheck() {
-    await refreshHealth();
+    await refreshHealth({ restartIfStopped: true });
     const sidecar = useSettingsStore.getState().sidecar;
     if (sidecar.status === "online" && sidecar.health) {
       const acceleration = describeAcceleration(sidecar.health);

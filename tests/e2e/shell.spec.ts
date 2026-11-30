@@ -370,6 +370,231 @@ test.describe("app shell", () => {
     expect(invoked).toContain("plugin:window|close");
     expect(invoked).toContain("plugin:dialog|open");
   });
+
+  test("non-blocking desktop sidecar startup avoids :8008, surfaces timeout diagnostics, and recovers on Retry", async ({
+    page,
+  }) => {
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+
+    const healthRequests: string[] = [];
+    await page.route("**/health*", async (route) => {
+      const url = route.request().url();
+      healthRequests.push(url);
+      if (url.startsWith("http://127.0.0.1:59123/")) {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            status: "ok",
+            version: "1.2.1",
+            cuda_available: false,
+            nvenc_available: false,
+            vram_mb: 0,
+            ffmpeg_available: true,
+            ffmpeg_path: "ffmpeg.exe",
+            ffprobe_available: true,
+            fonts_dir: "C:\\Users\\seal\\AppData\\Local\\Tafseer Clipper\\fonts",
+            work_dir: "C:\\Users\\seal\\AppData\\Local\\Tafseer Clipper\\work",
+            disk_cache_bytes: 0,
+            whisper: { model: "large-v3-turbo", loaded: false, device: "cpu", compute_type: "int8" },
+            acceleration: {
+              transcription: "cpu",
+              encoding: "cpu",
+              gpu_detected: false,
+              gpu_name: null,
+              cuda_runtime: false,
+              pack_installed: false,
+              reason: "no-nvidia-gpu",
+            },
+            providers: {
+              ollama: { detected: false, url: null, models: [] },
+              whisper_local: { models: [] },
+            },
+            hardware: { tier: "low" },
+          }),
+        });
+        return;
+      }
+      await route.abort();
+    });
+
+    await page.addInitScript(() => {
+      const invoked: string[] = [];
+      const callbacks = new Map<number, (payload: unknown) => void>();
+      const listeners = new Map<string, Map<number, number>>();
+      let nextCallbackId = 1;
+      let nextEventId = 1;
+
+      const makeSnapshot = (patch: Record<string, unknown>) => ({
+        phase: "starting",
+        url: null,
+        port: null,
+        generation: 1,
+        executable:
+          "C:\\Users\\seal\\AppData\\Local\\Programs\\Tafseer Clipper\\backend\\backend.exe",
+        executableExists: true,
+        startupMs: null,
+        exitCode: null,
+        error: null,
+        recentOutput: [],
+        logPath: "C:\\Users\\seal\\AppData\\Local\\Tafseer Clipper\\logs\\sidecar.log",
+        shellLogPath: "C:\\Users\\seal\\AppData\\Local\\Tafseer Clipper\\logs\\shell.log",
+        ...patch,
+      });
+
+      let shellState = makeSnapshot({ phase: "starting" });
+
+      const emitEvent = (eventName: string, payload: unknown) => {
+        const eventListeners = listeners.get(eventName);
+        if (!eventListeners) return;
+        for (const [eventId, cbId] of eventListeners.entries()) {
+          const cb = callbacks.get(cbId);
+          cb?.({ event: eventName, id: eventId, payload });
+        }
+      };
+
+      const host = window as unknown as {
+        __TAFSEER_SIDECAR_PENDING__?: boolean;
+        __TAFSEER_INVOKED__?: string[];
+        __EMIT_TAURI_EVENT__?: (eventName: string, payload: unknown) => void;
+        __TAURI_EVENT_PLUGIN_INTERNALS__?: Record<string, unknown>;
+        __TAURI_INTERNALS__?: Record<string, unknown>;
+      };
+
+      host.__TAFSEER_SIDECAR_PENDING__ = true;
+      host.__TAFSEER_INVOKED__ = invoked;
+      host.__EMIT_TAURI_EVENT__ = (eventName, payload) => {
+        if (eventName === "sidecar://status" && payload && typeof payload === "object") {
+          shellState = makeSnapshot(payload as Record<string, unknown>);
+        }
+        emitEvent(eventName, payload);
+      };
+
+      host.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+        unregisterListener: (eventName: string, eventId: number) => {
+          listeners.get(eventName)?.delete(eventId);
+        },
+      };
+
+      host.__TAURI_INTERNALS__ = {
+        metadata: {
+          currentWindow: { label: "main" },
+          currentWebview: { label: "main", windowLabel: "main" },
+        },
+        convertFileSrc: (filePath: string, protocol = "asset") =>
+          `http://${protocol}.localhost/${encodeURIComponent(filePath)}`,
+        transformCallback: (callback: (payload: unknown) => void) => {
+          const id = nextCallbackId++;
+          callbacks.set(id, callback);
+          return id;
+        },
+        unregisterCallback: (id: number) => {
+          callbacks.delete(id);
+        },
+        invoke: async (cmd: string, args?: Record<string, unknown>) => {
+          invoked.push(cmd);
+          if (cmd === "plugin:app|version") return "1.2.1";
+          if (cmd === "plugin:window|is_maximized") return false;
+          if (cmd === "plugin:path|resolve_directory" || cmd === "plugin:path|join") {
+            return "C:/Users/Test/AppData/Local/com.muham.tafseer-clipper";
+          }
+          if (cmd === "plugin:fs|exists") return false;
+          if (cmd === "plugin:event|listen") {
+            const eventName = String(args?.event ?? "");
+            const handlerId = Number(args?.handler ?? 0);
+            const eventId = nextEventId++;
+            let map = listeners.get(eventName);
+            if (!map) {
+              map = new Map();
+              listeners.set(eventName, map);
+            }
+            map.set(eventId, handlerId);
+            return eventId;
+          }
+          if (cmd === "plugin:event|unlisten") {
+            const eventName = String(args?.event ?? "");
+            const eventId = Number(args?.eventId ?? 0);
+            listeners.get(eventName)?.delete(eventId);
+            return null;
+          }
+          if (cmd === "sidecar_status") return shellState;
+          if (cmd === "restart_sidecar") {
+            shellState = makeSnapshot({ phase: "starting", generation: 2 });
+            window.setTimeout(() => {
+              const ready = makeSnapshot({
+                phase: "ready",
+                url: "http://127.0.0.1:59123",
+                port: 59123,
+                generation: 2,
+                startupMs: 320,
+              });
+              shellState = ready;
+              emitEvent("sidecar://status", ready);
+            }, 50);
+            return shellState;
+          }
+          return null;
+        },
+      };
+    });
+
+    await page.goto("/");
+
+    // While starting, the header shows Checking… and never touches :8008.
+    await expect(page.getByRole("button", { name: "Checking…" })).toBeVisible();
+    await page.waitForTimeout(200);
+    expect(healthRequests.filter((url) => url.includes(":8008"))).toEqual([]);
+
+    // Emitting a timeout event immediately surfaces Engine not responding + diagnostics.
+    await page.evaluate(() => {
+      const host = window as unknown as {
+        __EMIT_TAURI_EVENT__?: (name: string, payload: unknown) => void;
+      };
+      host.__EMIT_TAURI_EVENT__?.("sidecar://status", {
+        phase: "timeout",
+        url: null,
+        port: null,
+        generation: 1,
+        startupMs: 120000,
+        error: "The processing engine did not finish starting within 120s.",
+        recentOutput: ["Scanning sidecar libraries..."],
+      });
+    });
+
+    await expect(page.getByRole("button", { name: "Engine not responding" })).toBeVisible();
+    expect(healthRequests.filter((url) => url.includes(":8008"))).toEqual([]);
+
+    await page.getByRole("button", { name: "Open settings" }).click();
+    await page.getByRole("button", { name: "Engine & diagnostics", exact: true }).click();
+    await page.getByRole("button", { name: "Copy diagnostics" }).click();
+    await expect(page.getByText("Diagnostics copied")).toBeVisible();
+
+    const copiedText = await page.evaluate(() => navigator.clipboard.readText());
+    const bundle = JSON.parse(copiedText) as {
+      sidecar: { url: string | null; error: string | null; shell: { phase: string } | null };
+      paths: { sidecar_log: string | null; shell_log: string | null };
+    };
+    expect(bundle.sidecar.url).toBeNull();
+    expect(bundle.sidecar.error).toContain("120s");
+    expect(bundle.sidecar.shell?.phase).toBe("timeout");
+    expect(bundle.paths.sidecar_log).toContain("sidecar.log");
+    expect(bundle.paths.shell_log).toContain("shell.log");
+
+    await page.getByRole("button", { name: "Back to app" }).click();
+
+    // Clicking the status button invokes restart_sidecar and connects to the ephemeral port.
+    await page.getByRole("button", { name: "Engine not responding" }).click();
+    await expect(page.getByRole("button", { name: "Engine ready" })).toBeVisible({
+      timeout: 10_000,
+    });
+
+    const invoked = await page.evaluate(
+      () => (window as unknown as { __TAFSEER_INVOKED__?: string[] }).__TAFSEER_INVOKED__ ?? [],
+    );
+    expect(invoked).toContain("restart_sidecar");
+    expect(healthRequests.some((url) => url.startsWith("http://127.0.0.1:59123/health"))).toBe(true);
+    expect(healthRequests.filter((url) => url.includes(":8008"))).toEqual([]);
+  });
 });
 
 test.describe("no-session start screen", () => {
