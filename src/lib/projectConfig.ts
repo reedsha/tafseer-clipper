@@ -49,6 +49,7 @@ export interface GlobalConfigSource {
   subtitleMaxLines: 1 | 2;
   language: string;
   glossary: Array<{ id: string; find: string; replace: string; enabled: boolean }>;
+  stylePresetId?: string | null;
 }
 
 /** Copy the globals into a session's own snapshot. */
@@ -62,6 +63,7 @@ export function seedProjectConfig(source: GlobalConfigSource): ProjectConfig {
     subtitleMaxLines: source.subtitleMaxLines,
     language: source.language,
     glossary: source.glossary.map((entry) => ({ ...entry })),
+    ...(source.stylePresetId !== undefined ? { stylePresetId: source.stylePresetId } : {}),
   };
 }
 
@@ -141,7 +143,7 @@ function normalizeStyle(raw: unknown, fallback: ProjectStyle): ProjectStyle {
     outlineWidth: num(raw.outlineWidth, fallback.outlineWidth),
     outlineColor: str(raw.outlineColor, fallback.outlineColor),
     boxOpacity: num(raw.boxOpacity, fallback.boxOpacity),
-    bold: raw.bold !== false,
+    bold: typeof raw.bold === "boolean" ? raw.bold : fallback.bold,
     verticalOffset: num(raw.verticalOffset, fallback.verticalOffset),
     ...(typeof raw.lineHeightPad === "number" && Number.isFinite(raw.lineHeightPad)
       ? { lineHeightPad: raw.lineHeightPad }
@@ -188,7 +190,7 @@ export function normalizeProjectConfig(
     arabic: normalizeArabicStyle(raw.arabic, fallback.arabic),
     thai: normalizeStyle(raw.thai, fallback.thai),
     cutBufferSeconds: num(raw.cutBufferSeconds, fallback.cutBufferSeconds),
-    autoPad: raw.autoPad !== false,
+    autoPad: typeof raw.autoPad === "boolean" ? raw.autoPad : fallback.autoPad,
     maxCharsPerLine: num(raw.maxCharsPerLine, fallback.maxCharsPerLine),
     subtitleMaxLines: raw.subtitleMaxLines === 1 ? 1 : 2,
     language: str(raw.language, fallback.language),

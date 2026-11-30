@@ -157,20 +157,14 @@ function Stage1Config() {
   const { config, update: updateConfig, scopedToSession } = useEditableConfig();
   const glossary = config.glossary;
 
-  /**
-   * The dictionary is shared, so the session's copy always mirrors the global
-   * one. Copying the whole list keeps the two in step (same ids, same order)
-   * instead of drifting apart row by row.
-   */
-  function syncGlossaryToSession(): void {
-    if (!scopedToSession) return;
-    const entries = useSettingsStore.getState().glossary.map((entry) => ({ ...entry }));
-    updateConfig({ glossary: entries });
-  }
-
   const addGlossaryEntry = () => {
-    useSettingsStore.getState().addGlossaryEntry();
-    syncGlossaryToSession();
+    const entry = { id: crypto.randomUUID(), find: "", replace: "", enabled: true };
+    useSettingsStore.setState((state) => ({
+      glossary: [...state.glossary, { ...entry }],
+    }));
+    if (scopedToSession) {
+      updateConfig({ glossary: [...glossary, { ...entry }] });
+    }
   };
 
   const updateGlossaryEntry = (
@@ -178,12 +172,18 @@ function Stage1Config() {
     patch: { find?: string; replace?: string; enabled?: boolean },
   ) => {
     useSettingsStore.getState().updateGlossaryEntry(id, patch);
-    syncGlossaryToSession();
+    if (scopedToSession) {
+      updateConfig({
+        glossary: glossary.map((entry) => (entry.id === id ? { ...entry, ...patch } : entry)),
+      });
+    }
   };
 
   const removeGlossaryEntry = (id: string) => {
     useSettingsStore.getState().removeGlossaryEntry(id);
-    syncGlossaryToSession();
+    if (scopedToSession) {
+      updateConfig({ glossary: glossary.filter((entry) => entry.id !== id) });
+    }
   };
 
   /** Where Cloud STT uploads: a dedicated speech service, or the AI connection. */
@@ -1239,8 +1239,13 @@ function Stage3Config() {
   } = useEditableConfig();
   const arabic = config.arabic as ArabicStyle;
   const thai = config.thai as ThaiStyle;
+  const project = useProjectStore((state) => state.project);
   const presets = useSettingsStore((state) => state.presets);
-  const activePresetId = useSettingsStore((state) => state.activePresetId);
+  const globalActivePresetId = useSettingsStore((state) => state.activePresetId);
+  const activePresetId =
+    scopedToSession && project?.config
+      ? (project.config.stylePresetId ?? null)
+      : globalActivePresetId;
   const createPreset = useSettingsStore((state) => state.createPreset);
   const renamePreset = useSettingsStore((state) => state.renamePreset);
   const deletePreset = useSettingsStore((state) => state.deletePreset);
@@ -1268,8 +1273,6 @@ function Stage3Config() {
 
   const updateEditor = (patch: Parameters<typeof updateConfig>[0]) => updateConfig(patch);
 
-  const project = useProjectStore((state) => state.project);
-
   const fontInputRef = useRef<HTMLInputElement>(null);
   const [importingFonts, setImportingFonts] = useState(false);
 
@@ -1282,6 +1285,7 @@ function Stage3Config() {
   /** View-only clip frame in the preset preview; never saved in a preset. */
   const [showClip, setShowClip] = useState(false);
   const presetSnapshotRef = useRef<{
+    hadConfig: boolean;
     arabic: ArabicStyle;
     thai: ThaiStyle;
     activePresetId: string | null;
@@ -1355,6 +1359,7 @@ function Stage3Config() {
   function openPresetDialog(preset: StylePreset | null) {
     const global = useSettingsStore.getState();
     presetSnapshotRef.current = {
+      hadConfig: Boolean(useProjectStore.getState().project?.config),
       arabic: { ...arabic },
       thai: { ...thai },
       activePresetId,
@@ -1395,13 +1400,17 @@ function Stage3Config() {
         },
       }));
       if (scopedToSession) {
-        updateConfig({
-          arabic: { ...snap.arabic },
-          thai: { ...snap.thai },
-          maxCharsPerLine: snap.maxCharsPerLine,
-          subtitleMaxLines: snap.subtitleMaxLines,
-          stylePresetId: snap.activePresetId,
-        });
+        if (snap.hadConfig) {
+          updateConfig({
+            arabic: { ...snap.arabic },
+            thai: { ...snap.thai },
+            maxCharsPerLine: snap.maxCharsPerLine,
+            subtitleMaxLines: snap.subtitleMaxLines,
+            stylePresetId: snap.activePresetId,
+          });
+        } else {
+          useProjectStore.getState().updateProject({ config: undefined });
+        }
       }
     }
     setPresetDialogOpen(false);
@@ -1477,7 +1486,7 @@ function Stage3Config() {
                         aria-label={`Update ${preset.name} with the current style`}
                         title="Update this preset with the current style"
                         onClick={() => {
-                          updatePreset(preset.id);
+                          updatePreset(preset.id, scopedToSession ? { arabic, thai } : undefined);
                           toast.success("Preset updated", { description: preset.name });
                         }}
                       >
@@ -1719,10 +1728,19 @@ function Stage3Config() {
                       scopedToSession ? { arabic, thai } : undefined,
                     );
                     renamePreset(editingPresetId, name);
+                    if (scopedToSession) {
+                      updateConfig({ stylePresetId: editingPresetId });
+                    }
                     setPresetDialogOpen(false);
                     toast.success(L("Style preset updated"), { description: name });
                   } else {
-                    createPreset(name, scopedToSession ? { arabic, thai } : undefined);
+                    const createdId = createPreset(
+                      name,
+                      scopedToSession ? { arabic, thai } : undefined,
+                    );
+                    if (scopedToSession) {
+                      updateConfig({ stylePresetId: createdId });
+                    }
                     setPresetDialogOpen(false);
                     toast.success(L("Style preset saved"), { description: name });
                   }

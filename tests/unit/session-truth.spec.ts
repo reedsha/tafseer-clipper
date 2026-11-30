@@ -3,7 +3,7 @@ import { expect, test } from "@playwright/test";
 import { serializeProject } from "../../src/lib/projectFile";
 import { gateWithoutCompanions, parseProjectPayload } from "../../src/lib/projectFile";
 import { applyTaskResult } from "../../src/lib/taskResults";
-import { isSessionAssetPath } from "../../src/lib/sessionAssets";
+import { isSessionAssetPath, resolveInsertPath } from "../../src/lib/sessionAssets";
 import type { ProjectClip, ProjectData, RenderRecord } from "../../src/lib/projectTypes";
 
 function makeProject(patch: Partial<ProjectData> = {}): ProjectData {
@@ -147,12 +147,25 @@ test.describe("render history", () => {
 });
 
 test.describe("legacy clip bounds", () => {
-  test("a clip whose bounds equal its speech bounds is marked legacy", () => {
+  test("a clip saved without separate speech bounds is marked legacy", () => {
+    const project = makeProject({
+      clips: [makeClip("c1", { start: 10, end: 40 })],
+    });
+    const rawPayload = JSON.parse(serializeProject(project));
+    delete rawPayload.project.clips[0].speechStart;
+    delete rawPayload.project.clips[0].speechEnd;
+    const reloaded = parseProjectPayload(rawPayload);
+    expect(reloaded.clips[0].legacyBounds).toBe(true);
+    expect(reloaded.clips[0].speechStart).toBe(10);
+    expect(reloaded.clips[0].speechEnd).toBe(40);
+  });
+
+  test("a modern clip with equal speech bounds (e.g. autoPad off) is not marked legacy", () => {
     const project = makeProject({
       clips: [makeClip("c1", { start: 10, end: 40, speechStart: 10, speechEnd: 40 })],
     });
     const reloaded = parseProjectPayload(JSON.parse(serializeProject(project)));
-    expect(reloaded.clips[0].legacyBounds).toBe(true);
+    expect(reloaded.clips[0].legacyBounds).toBeUndefined();
   });
 
   test("a clip with separate speech bounds is not marked legacy", () => {
@@ -182,6 +195,15 @@ test.describe("session asset paths", () => {
     expect(isSessionAssetPath("blob:http://localhost/abc")).toBe(false);
     expect(isSessionAssetPath("")).toBe(false);
     expect(isSessionAssetPath(null)).toBe(false);
+  });
+
+  test("browser build passes blob/data insert URLs through for preview", async () => {
+    expect(await resolveInsertPath("s1", "blob:http://localhost/abc")).toBe(
+      "blob:http://localhost/abc",
+    );
+    expect(await resolveInsertPath("s1", "data:image/png;base64,AAA")).toBe(
+      "data:image/png;base64,AAA",
+    );
   });
 });
 

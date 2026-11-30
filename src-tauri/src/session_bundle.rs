@@ -9,7 +9,8 @@
 //! Deliberately free of Tauri so the layout rules can be unit-tested with
 //! plain `rustc --test`.
 
-use std::io::{Cursor, Read, Write};
+use std::collections::HashSet;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,18 @@ const SESSION_ENTRIES: &[&str] = &["session.tafseer", "transcript.json", "peaks.
 
 /// The folder inside the bundle that carries the imported fonts.
 pub const FONTS_DIR: &str = "fonts";
+
+/// Font file extensions a bundle may install.
+pub const ALLOWED_FONT_EXTENSIONS: &[&str] = &["ttf", "otf"];
+
+/// Media extensions the app may own inside a session's `assets/` folder.
+pub const INSERT_ASSET_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "gif", "mp4", "mov", "mkv", "webm", "avi", "m4v",
+];
+
+const MAX_BUNDLE_ENTRIES: usize = 512;
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_BUNDLE_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// What a bundle says about itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,19 +64,55 @@ pub struct BundleFile {
 
 /// Reject a name that would escape the bundle when it is extracted.
 fn is_safe_archive_path(name: &str) -> bool {
-    if name.is_empty() || name.starts_with('/') || name.starts_with('\\') {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.starts_with('\\')
+        || name.contains('\\')
+    {
         return false;
     }
-    // A Windows drive letter (`C:`) or a UNC path would escape the folder.
+    // A Windows drive letter (`C:`) or an NTFS stream would escape the folder.
     if name.contains(':') {
         return false;
     }
-    !Path::new(name)
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
+    !Path::new(name).components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::CurDir | Component::RootDir | Component::Prefix(_)
+        )
+    })
 }
 
-/// Write a bundle.
+fn has_allowed_extension(name: &str, allowed: &[&str]) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| allowed.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate)))
+}
+
+fn is_allowed_session_entry(name: &str) -> bool {
+    if SESSION_ENTRIES
+        .iter()
+        .any(|entry| *entry != "assets" && *entry == name)
+    {
+        return true;
+    }
+    if let Some(asset) = name.strip_prefix("assets/") {
+        return !asset.is_empty()
+            && !asset.contains('/')
+            && has_allowed_extension(asset, INSERT_ASSET_EXTENSIONS);
+    }
+    false
+}
+
+fn is_allowed_font_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && is_safe_archive_path(name)
+        && has_allowed_extension(name, ALLOWED_FONT_EXTENSIONS)
+}
+
+/// Write a bundle atomically using a sibling temporary file.
 ///
 /// `files` are the session's own files; `fonts` are the imported font files
 /// the session's styles reference. Everything is written under one root so a
@@ -74,38 +123,38 @@ pub fn write_bundle(
     files: &[BundleFile],
     fonts: &[BundleFile],
 ) -> Result<(), String> {
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let file = std::fs::File::create(target).map_err(|error| error.to_string())?;
-    let mut writer = ZipWriter::new(file);
-    let options = SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
-        .unix_permissions(0o644);
+    crate::session_store::atomic_write_file(target, false, |tmp_path| {
+        let file = std::fs::File::create(tmp_path).map_err(|error| error.to_string())?;
+        let mut writer = ZipWriter::new(file);
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .unix_permissions(0o644);
 
-    let manifest_json =
-        serde_json::to_string_pretty(manifest).map_err(|error| error.to_string())?;
-    writer
-        .start_file(MANIFEST_NAME, options)
-        .map_err(|error| error.to_string())?;
-    writer
-        .write_all(manifest_json.as_bytes())
-        .map_err(|error| error.to_string())?;
+        let manifest_json =
+            serde_json::to_string_pretty(manifest).map_err(|error| error.to_string())?;
+        writer
+            .start_file(MANIFEST_NAME, options)
+            .map_err(|error| error.to_string())?;
+        writer
+            .write_all(manifest_json.as_bytes())
+            .map_err(|error| error.to_string())?;
 
-    for entry in files {
-        write_entry(&mut writer, entry, options)?;
-    }
-    for font in fonts {
-        let name = format!("{FONTS_DIR}/{}", font.name);
-        let entry = BundleFile {
-            source: font.source.clone(),
-            name,
-        };
-        write_entry(&mut writer, &entry, options)?;
-    }
+        for entry in files {
+            write_entry(&mut writer, entry, options)?;
+        }
+        for font in fonts {
+            let name = format!("{FONTS_DIR}/{}", font.name);
+            let entry = BundleFile {
+                source: font.source.clone(),
+                name,
+            };
+            write_entry(&mut writer, &entry, options)?;
+        }
 
-    writer.finish().map_err(|error| error.to_string())?;
-    Ok(())
+        let finished = writer.finish().map_err(|error| error.to_string())?;
+        finished.sync_all().map_err(|error| error.to_string())?;
+        Ok(())
+    })
 }
 
 fn write_entry(
@@ -116,14 +165,12 @@ fn write_entry(
     if !is_safe_archive_path(&entry.name) {
         return Err(format!("Unsafe bundle path: {}", entry.name));
     }
-    let bytes = std::fs::read(&entry.source)
+    let mut source = std::fs::File::open(&entry.source)
         .map_err(|error| format!("Could not read {}: {error}", entry.source.display()))?;
     writer
         .start_file(&entry.name, options)
         .map_err(|error| error.to_string())?;
-    writer
-        .write_all(&bytes)
-        .map_err(|error| error.to_string())?;
+    std::io::copy(&mut source, writer).map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -138,41 +185,78 @@ pub struct ExtractedBundle {
 
 /// Read a bundle and check its shape.
 pub fn read_bundle(source: &Path) -> Result<ExtractedBundle, String> {
-    let bytes =
-        std::fs::read(source).map_err(|error| format!("Could not read the bundle: {error}"))?;
-    let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    let file =
+        std::fs::File::open(source).map_err(|error| format!("Could not read the bundle: {error}"))?;
+    let mut archive = ZipArchive::new(file).map_err(|error| error.to_string())?;
+    if archive.len() > MAX_BUNDLE_ENTRIES {
+        return Err("This session bundle contains too many files.".to_string());
+    }
 
     let mut manifest: BundleManifest = {
-        let mut entry = archive
+        let entry = archive
             .by_name(MANIFEST_NAME)
             .map_err(|_| "This is not a Tafseer Clipper session bundle.".to_string())?;
         let mut text = String::new();
         entry
+            .take(MAX_MANIFEST_BYTES + 1)
             .read_to_string(&mut text)
             .map_err(|error| error.to_string())?;
+        if text.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err("The bundle manifest is too large.".to_string());
+        }
         serde_json::from_str(&text).map_err(|error| error.to_string())?
     };
 
     let mut files = Vec::new();
     let mut fonts = Vec::new();
+    let mut seen_entries = HashSet::new();
+    let mut total_bytes: u64 = 0;
+
     for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
+        let entry = archive.by_index(index).map_err(|error| error.to_string())?;
+        if entry.is_dir() {
+            continue;
+        }
         let name = entry.name().map_err(|error| error.to_string())?.to_string();
         if !is_safe_archive_path(&name) {
             return Err(format!("Unsafe bundle path: {name}"));
         }
+        if !seen_entries.insert(name.clone()) {
+            return Err(format!("Duplicate bundle entry: {name}"));
+        }
         if name == MANIFEST_NAME {
             continue;
         }
+
+        let font_name = name.strip_prefix(&format!("{FONTS_DIR}/"));
+        if let Some(file_name) = font_name {
+            if !is_allowed_font_name(file_name) {
+                return Err(format!("Unsupported font entry in bundle: {name}"));
+            }
+        } else if !is_allowed_session_entry(&name) {
+            return Err(format!("Unexpected entry in bundle: {name}"));
+        }
+
+        let remaining = MAX_BUNDLE_UNCOMPRESSED_BYTES.saturating_sub(total_bytes);
         let mut bytes = Vec::new();
         entry
+            .take(remaining + 1)
             .read_to_end(&mut bytes)
             .map_err(|error| error.to_string())?;
-        if let Some(file_name) = name.strip_prefix(&format!("{FONTS_DIR}/")) {
+        if bytes.len() as u64 > remaining {
+            return Err("This session bundle exceeds the maximum allowed size.".to_string());
+        }
+        total_bytes += bytes.len() as u64;
+
+        if let Some(file_name) = font_name {
             fonts.push((file_name.to_string(), bytes));
         } else {
             files.push((name, bytes));
         }
+    }
+
+    if !files.iter().any(|(name, _)| name == "session.tafseer") {
+        return Err("The bundle is missing its session file (session.tafseer).".to_string());
     }
 
     // The manifest's font list must match what the archive actually carries,
@@ -191,9 +275,30 @@ pub fn read_bundle(source: &Path) -> Result<ExtractedBundle, String> {
     })
 }
 
-/// The session files a bundle is expected to carry.
-pub fn session_entry_names() -> &'static [&'static str] {
-    SESSION_ENTRIES
+/// Replace the session id inside the bundle's `session.tafseer` gate and manifest
+/// so importing creates an independent session without overwriting the source.
+pub fn rewrite_gate_session_id(
+    bundle: &mut ExtractedBundle,
+    new_session_id: &str,
+) -> Result<(), String> {
+    let (_, bytes) = bundle
+        .files
+        .iter_mut()
+        .find(|(name, _)| name == "session.tafseer")
+        .ok_or_else(|| "The bundle is missing its session file (session.tafseer).".to_string())?;
+    let mut value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| format!("Invalid session file in bundle: {error}"))?;
+    let project = value
+        .get_mut("project")
+        .and_then(|item| item.as_object_mut())
+        .ok_or_else(|| "Bundle session file has no project object.".to_string())?;
+    project.insert(
+        "id".to_string(),
+        serde_json::Value::String(new_session_id.to_string()),
+    );
+    *bytes = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
+    bundle.manifest.session_id = new_session_id.to_string();
+    Ok(())
 }
 
 /// Write an extracted bundle into a session folder.
@@ -361,6 +466,8 @@ mod tests {
     #[test]
     fn unsafe_paths_are_refused() {
         assert!(!is_safe_archive_path("../escape"));
+        assert!(!is_safe_archive_path("./dot"));
+        assert!(!is_safe_archive_path("assets\\..\\escape"));
         assert!(!is_safe_archive_path("/absolute"));
         assert!(!is_safe_archive_path("C:/windows"));
         assert!(!is_safe_archive_path(""));
@@ -399,5 +506,105 @@ mod tests {
             b"keep me"
         );
         assert!(session_dir.join("session.tafseer").exists());
+    }
+
+    #[test]
+    fn rewrite_gate_session_id_updates_gate_and_manifest() {
+        let scratch = ScratchDir::new("rewrite-id");
+        let gate = scratch.path().join("session.tafseer");
+        std::fs::write(
+            &gate,
+            br#"{"format":"tafseer-project","schemaVersion":2,"project":{"id":"old-id","name":"Lecture"}}"#,
+        )
+        .unwrap();
+        let bundle_path = scratch.path().join("out.tafseer.zip");
+        let mut m = manifest();
+        m.fonts.clear();
+        write_bundle(
+            &bundle_path,
+            &m,
+            &[BundleFile {
+                source: gate,
+                name: "session.tafseer".to_string(),
+            }],
+            &[],
+        )
+        .expect("write bundle");
+
+        let mut bundle = read_bundle(&bundle_path).expect("read bundle");
+        rewrite_gate_session_id(&mut bundle, "new-id").expect("rewrite id");
+        assert_eq!(bundle.manifest.session_id, "new-id");
+        let gate_bytes = &bundle.files[0].1;
+        let parsed: serde_json::Value = serde_json::from_slice(gate_bytes).unwrap();
+        assert_eq!(parsed["project"]["id"], "new-id");
+    }
+
+    #[test]
+    fn read_bundle_skips_directories_and_rejects_disallowed_or_missing_gate_entries() {
+        let scratch = ScratchDir::new("strict-entries");
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let valid_manifest = serde_json::to_string(&BundleManifest {
+            app: "Tafseer Clipper".to_string(),
+            schema_version: 2,
+            session_id: "s1".to_string(),
+            name: "Lecture".to_string(),
+            fonts: vec![],
+        })
+        .unwrap();
+
+        // 1. Directory entries alongside valid files are skipped cleanly.
+        let with_dirs = scratch.path().join("with-dirs.tafseer.zip");
+        {
+            let mut writer = ZipWriter::new(std::fs::File::create(&with_dirs).unwrap());
+            writer.add_directory("assets/", options).unwrap();
+            writer.start_file(MANIFEST_NAME, options).unwrap();
+            writer.write_all(valid_manifest.as_bytes()).unwrap();
+            writer.start_file("session.tafseer", options).unwrap();
+            writer.write_all(b"{}").unwrap();
+            writer.start_file("assets/slide.png", options).unwrap();
+            writer.write_all(b"png").unwrap();
+            writer.finish().unwrap();
+        }
+        let parsed = read_bundle(&with_dirs).expect("bundle with dir entry succeeds");
+        assert_eq!(parsed.files.len(), 2);
+
+        // 2. Missing session.tafseer is rejected.
+        let no_gate = scratch.path().join("no-gate.tafseer.zip");
+        {
+            let mut writer = ZipWriter::new(std::fs::File::create(&no_gate).unwrap());
+            writer.start_file(MANIFEST_NAME, options).unwrap();
+            writer.write_all(valid_manifest.as_bytes()).unwrap();
+            writer.start_file("transcript.json", options).unwrap();
+            writer.write_all(b"{}").unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(read_bundle(&no_gate).is_err());
+
+        // 3. Disallowed session entry or non-font under fonts/ is rejected.
+        let evil_entry = scratch.path().join("evil.tafseer.zip");
+        {
+            let mut writer = ZipWriter::new(std::fs::File::create(&evil_entry).unwrap());
+            writer.start_file(MANIFEST_NAME, options).unwrap();
+            writer.write_all(valid_manifest.as_bytes()).unwrap();
+            writer.start_file("session.tafseer", options).unwrap();
+            writer.write_all(b"{}").unwrap();
+            writer.start_file("payload.exe", options).unwrap();
+            writer.write_all(b"MZ").unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(read_bundle(&evil_entry).is_err());
+
+        let nested_font = scratch.path().join("nested-font.tafseer.zip");
+        {
+            let mut writer = ZipWriter::new(std::fs::File::create(&nested_font).unwrap());
+            writer.start_file(MANIFEST_NAME, options).unwrap();
+            writer.write_all(valid_manifest.as_bytes()).unwrap();
+            writer.start_file("session.tafseer", options).unwrap();
+            writer.write_all(b"{}").unwrap();
+            writer.start_file("fonts/sub/Custom.ttf", options).unwrap();
+            writer.write_all(b"ttf").unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(read_bundle(&nested_font).is_err());
     }
 }

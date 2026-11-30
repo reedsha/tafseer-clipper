@@ -545,6 +545,33 @@ test.describe("serialized write queue", () => {
     expect(written).toEqual([]);
   });
 
+  test("a snapshot queued while load() returns null is not wiped by the dropped merge", async () => {
+    const written: string[] = [];
+    const dropped: string[] = [];
+    let releaseLoad!: () => void;
+    const loadBlocked = new Promise<void>((resolve) => {
+      releaseLoad = resolve;
+    });
+    const queue = createSessionWriteQueue({
+      write: async (project) => {
+        written.push(project.name);
+        return "written";
+      },
+      load: async () => {
+        await loadBlocked;
+        return null;
+      },
+      onDropped: (projectId) => dropped.push(projectId),
+    });
+    queue.enqueueMerge("s1", (project) => ({ ...project, name: "merged" }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    queue.enqueue(makeProject("s1", { name: "fresh snapshot" }));
+    releaseLoad();
+    expect(await queue.flush(2_000)).toBe(true);
+    expect(dropped).toEqual(["s1"]);
+    expect(written).toEqual(["fresh snapshot"]);
+  });
+
   test("drop discards a queued snapshot but waits for the write already running", async () => {
     const written: string[] = [];
     const queue = createSessionWriteQueue({
@@ -604,6 +631,37 @@ test.describe("session folders on disk", () => {
     await disk.writeSession(project);
     await disk.writeSession({ ...project, transcriptId: "t2", transcript: makeTranscript("two") });
     expect(fs.writes.filter((path) => path.endsWith("transcript.json"))).toHaveLength(2);
+  });
+
+  test("edited transcript content rewrites companions even when transcriptId is null", async () => {
+    const fs = new MemoryFs();
+    const disk = new SessionDisk(fs, ROOT);
+    await disk.writeSession(makeProject("s1", { transcriptId: null, transcript: makeTranscript("one") }));
+    await disk.writeSession(makeProject("s1", { transcriptId: null, transcript: makeTranscript("two") }));
+    expect(fs.writes.filter((path) => path.endsWith("transcript.json"))).toHaveLength(2);
+  });
+
+  test("saving a gate whose transcript file is missing keeps its companion pointer", async () => {
+    const fs = new MemoryFs();
+    const disk = new SessionDisk(fs, ROOT);
+    await disk.writeSession(makeProject("s1", { transcriptId: "t1", transcript: makeTranscript("x") }));
+    fs.files.delete(`${ROOT}/s1/transcript.json`);
+    const loaded = await disk.readSession("s1");
+    expect(loaded?.transcriptStatus).toBe("missing");
+    expect(loaded?.project.transcript).toBeNull();
+    await disk.writeSession({ ...loaded!.project, name: "Edited while missing" });
+    const reloaded = await disk.readSession("s1");
+    expect(reloaded?.transcriptStatus).toBe("missing");
+    expect(reloaded?.project.name).toBe("Edited while missing");
+  });
+
+  test("replacing a lecture without a transcript yet clears stale companion pointers", async () => {
+    const fs = new MemoryFs();
+    const disk = new SessionDisk(fs, ROOT);
+    await disk.writeSession(makeProject("s1", { transcriptId: "t1", transcript: makeTranscript("x") }));
+    await disk.writeSession(makeProject("s1", { transcriptId: null, transcript: null }));
+    const reloaded = await disk.readSession("s1");
+    expect(reloaded?.transcriptStatus).toBe("none");
   });
 
   test("resume restores the transcript and waveform on a cold cache", async () => {
@@ -694,6 +752,23 @@ test.describe("session folders on disk", () => {
     expect(reconcileIndex(index, fourth).entries.s1).toBeUndefined();
   });
 
+  test("the folder scan falls back to session.tafseer.bak when the primary gate is corrupt or missing", async () => {
+    const fs = new MemoryFs();
+    const disk = new SessionDisk(fs, ROOT);
+    await disk.writeSession(makeProject("s1", { name: "First" }));
+    await disk.writeSession(makeProject("s1", { name: "Second" }));
+    fs.seed(`${ROOT}/s1/session.tafseer`, "{ torn");
+
+    const scanned = await disk.scanSessions(emptyIndex());
+    const index = reconcileIndex(emptyIndex(), scanned);
+    expect(index.entries.s1?.name).toBe("First");
+    expect(index.entries.s1?.fileMtime).toBeNull();
+
+    fs.files.delete(`${ROOT}/s1/session.tafseer`);
+    const scannedMissing = await disk.scanSessions(emptyIndex());
+    expect(scannedMissing.find((item) => item.id === "s1")?.project?.name).toBe("First");
+  });
+
   test("thirty-one sessions stay listed: the index has no eviction", async () => {
     const fs = new MemoryFs();
     const disk = new SessionDisk(fs, ROOT);
@@ -742,7 +817,12 @@ test.describe("legacy migration", () => {
   test("migration copies every legacy session, keeps the originals, and is idempotent", async () => {
     const fs = new MemoryFs();
     const disk = new SessionDisk(fs, ROOT);
-    const withTranscript = makeProject("aaa", { transcriptId: "t1", transcript: makeTranscript("a"), updatedAt: 10 });
+    const withTranscript = makeProject("aaa", {
+      transcriptId: "t1",
+      transcript: makeTranscript("a"),
+      audioPath: "C:/work/audio.wav",
+      updatedAt: 10,
+    });
     const withoutTranscript = makeProject("ccc", { updatedAt: 30 });
     fs.seed(`${ROOT}/Lecture-aaa.tafseer`, serializeProject(withTranscript));
     fs.seed(`${ROOT}/Lecture-ccc.tafseer`, serializeProject(withoutTranscript));
@@ -851,8 +931,21 @@ test.describe("legacy migration", () => {
     fs.setMtime(`${ROOT}/same.tafseer`, NOW - 40 * DAY);
     fs.setMtime(`${ROOT}/legacy-backup/same.tafseer`, NOW - 5 * DAY);
     const result = await disk.retireLegacyFiles([ROOT], NOW);
-    expect(result.retired).toEqual([`${ROOT}/legacy-backup/same.tafseer.${NOW}`]);
+    expect(result.retired).toEqual([`${ROOT}/legacy-backup/same.${NOW}.tafseer`]);
     expect(fs.text(`${ROOT}/legacy-backup/same.tafseer`)).toBe("already here");
+  });
+
+  test("retireLegacyFiles skips unmigrated manual .tafseer files when migratedIds is supplied", async () => {
+    const fs = new MemoryFs();
+    const disk = new SessionDisk(fs, ROOT);
+    fs.seed("/mem/custom/migrated.tafseer", serializeProject(makeProject("aaa")));
+    fs.seed("/mem/custom/manual-save.tafseer", serializeProject(makeProject("manual-id")));
+    fs.setMtime("/mem/custom/migrated.tafseer", NOW - 40 * DAY);
+    fs.setMtime("/mem/custom/manual-save.tafseer", NOW - 40 * DAY);
+
+    const result = await disk.retireLegacyFiles(["/mem/custom"], NOW, undefined, new Set(["aaa"]));
+    expect(result.retired).toEqual([`${ROOT}/legacy-backup/migrated.tafseer`]);
+    expect(fs.files.has("/mem/custom/manual-save.tafseer")).toBe(true);
   });
 
   test("the scan ignores the trash and legacy-backup folders", async () => {

@@ -30,7 +30,14 @@ import {
   CommandSeparator,
 } from "@/components/ui/command";
 import { describeAcceleration, isGpuEncodingAvailable } from "@/lib/acceleration";
-import { openProjectFile, saveProjectFile, suggestProjectFileName } from "@/lib/projectFile";
+import { loadImportedFonts } from "@/lib/fonts";
+import {
+  isDesktopRuntime,
+  openProjectFile,
+  saveProjectFile,
+  suggestProjectFileName,
+} from "@/lib/projectFile";
+import { projectStorage } from "@/lib/projectStorage";
 import {
   BUNDLE_EXTENSION,
   canExportBundles,
@@ -123,7 +130,11 @@ export function CommandMenu() {
     try {
       const result = await saveProjectFile(current);
       if (result === "saved") {
-        useProjectStore.getState().markSaved();
+        const store = useProjectStore.getState();
+        // Keep the managed session folder current on desktop too so closing
+        // right after Save As never drops recent edits.
+        if (isDesktopRuntime()) store.autosave();
+        else store.markSaved();
         toast.success("Session saved", {
           description: suggestProjectFileName(current),
         });
@@ -137,8 +148,9 @@ export function CommandMenu() {
     try {
       const opened = await openProjectFile();
       if (!opened) return;
-      useProjectStore.getState().openProject(opened.project);
-      useProjectStore.setState({ transcriptStatus: opened.transcriptStatus });
+      useProjectStore
+        .getState()
+        .openProject(opened.project, { transcriptStatus: opened.transcriptStatus });
       toast.success("Session opened", { description: opened.project.name });
     } catch (error) {
       toast.error("Could not open session", { description: describeError(error) });
@@ -158,7 +170,13 @@ export function CommandMenu() {
     try {
       // The bundle holds what is on disk, so the pending save is flushed
       // first: an exported bundle must not miss the last edit.
-      await useProjectStore.getState().flushPendingSaves(5_000);
+      const flushed = await useProjectStore.getState().flushPendingSaves(5_000);
+      if (!flushed) {
+        toast.error("Could not finish saving the session", {
+          description: "Wait for auto-save to finish, then try exporting the bundle again.",
+        });
+        return;
+      }
       const { save } = await import("@tauri-apps/plugin-dialog");
       const target = await save({
         defaultPath: `${current.name.replace(/[\\/:*?"<>|]/g, "-")}.${BUNDLE_EXTENSION}`,
@@ -187,17 +205,27 @@ export function CommandMenu() {
       const path = Array.isArray(selected) ? selected[0] : selected;
       if (!path) return;
       const imported = await importSessionBundle(path);
-      // The imported session is on disk now; the list has to learn about it,
-      // and the fonts it brings have to be registered with the engine.
-      const store = useProjectStore.getState();
-      store.registerSession(imported.sessionId, imported.name);
       if (imported.fonts.length > 0) {
-        const fonts = await registerBundleFonts(imported.fonts);
-        if (fonts.length > 0) {
-          useSettingsStore.getState().setImportedFonts(fonts, null);
+        try {
+          const fonts = await registerBundleFonts(imported.fonts);
+          if (fonts.length > 0) {
+            useSettingsStore.getState().setImportedFonts(fonts, null);
+            await loadImportedFonts(fonts);
+          }
+        } catch {
+          toast.warning("Imported fonts could not be registered yet", {
+            description: "The session opened, but custom faces need the processing engine running.",
+          });
         }
       }
-      await useProjectStore.getState().resumeRecent(imported.sessionId);
+      const resumed = await useProjectStore.getState().resumeRecent(imported.sessionId);
+      if (!resumed) {
+        throw new Error("Could not open the imported session.");
+      }
+      const opened = useProjectStore.getState().project;
+      if (opened && isDesktopRuntime()) {
+        void projectStorage.registerImported(opened);
+      }
       toast.success("Session bundle imported", {
         description:
           imported.fonts.length > 0

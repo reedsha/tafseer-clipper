@@ -217,12 +217,13 @@ function normalizeClips(value: unknown): ProjectClip[] {
       speechEnd,
       approved: raw.approved === true,
       createdAt: num(raw.createdAt, Date.now()),
-      // A clip saved before the speech bounds were stored separately has the
-      // padded bounds in both places. Marking it keeps the cut buffer from
-      // padding it a second time (audit B11).
+      // A clip saved before the speech bounds were stored separately has no
+      // `speechStart`/`speechEnd`. Marking it keeps the cut buffer from
+      // padding it a second time (audit B11) without flagging modern clips
+      // saved with `autoPad: false` or a 0 s cut buffer.
       ...(raw.legacyBounds === true
         ? { legacyBounds: true }
-        : speechStart === start && speechEnd === end
+        : raw.speechStart === undefined && raw.speechEnd === undefined
           ? { legacyBounds: true }
           : {}),
     });

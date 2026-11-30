@@ -4,6 +4,7 @@
  * in-memory filesystem.
  */
 
+import { parseProjectPayload } from "./projectFile";
 import type { ProjectData } from "./projectTypes";
 import {
   GATE_BACKUP_FILE_NAME,
@@ -75,6 +76,8 @@ export class SessionDisk {
   private readonly fs: SessionFs;
   /** Companion pointers currently on disk, per session. */
   private readonly companions = new Map<string, SessionCompanions | null>();
+  /** Content key of the last transcript written or read by this process, per session. */
+  private readonly transcriptKeys = new Map<string, string>();
   /** Content key of the last gate written by this process, per session. */
   private readonly gateKeys = new Map<string, string>();
 
@@ -119,11 +122,16 @@ export class SessionDisk {
     return joinPath(this.root, STORAGE_FILE_NAME);
   }
 
+  /** Observed gate mtime on disk, or `null` when missing. */
+  async gateMtime(id: string): Promise<number | null> {
+    return this.fs.mtime(this.gatePath(id));
+  }
+
   /**
    * Write one session. Companions (transcript + peaks) are written only when the
-   * transcript identity changes; the gate is skipped when its content is unchanged.
-   * Order matters: companions first, gate last, so the gate never points at a
-   * transcript that is not on disk yet.
+   * transcript content or identity changes; the gate is skipped when its content
+   * is unchanged. Order matters: companions first, gate last, so the gate never
+   * points at a transcript that is not on disk yet.
    */
   async writeSession(project: ProjectData): Promise<"written" | "unchanged"> {
     const id = project.id;
@@ -134,16 +142,29 @@ export class SessionDisk {
 
     let companions = this.companions.get(id) ?? null;
     if (project.transcript) {
+      const serialized = serializeTranscript(project.transcript, project.transcriptId);
+      const transcriptKey = `${serialized.peakCount}\n${serialized.text}`;
       const desired: SessionCompanions = {
         transcriptId: project.transcriptId,
-        peakCount: project.transcript.peaks?.length ?? 0,
+        peakCount: serialized.peakCount,
       };
-      if (!sameCompanions(companions, desired)) {
-        const serialized = serializeTranscript(project.transcript, project.transcriptId);
+      if (this.transcriptKeys.get(id) !== transcriptKey || !sameCompanions(companions, desired)) {
         await this.fs.writeBytes(this.peaksPath(id), serialized.peaks);
         await this.fs.writeText(this.transcriptPath(id), serialized.text, false);
-        companions = { transcriptId: project.transcriptId, peakCount: serialized.peakCount };
+        this.transcriptKeys.set(id, transcriptKey);
+        companions = desired;
       }
+    } else if (project.transcriptId === null) {
+      companions = null;
+      this.transcriptKeys.delete(id);
+    } else if (companions?.transcriptId !== project.transcriptId) {
+      // Preserve companion pointers when saving a gate whose transcript file is
+      // missing on disk, so reopening still surfaces the missing-transcript notice.
+      const onDisk = (await this.tryParseGate(this.gatePath(id)))?.companions ?? null;
+      companions =
+        onDisk?.transcriptId === project.transcriptId
+          ? onDisk
+          : { transcriptId: project.transcriptId, peakCount: 0 };
     }
 
     const { text, key } = serializeGate(project, companions, new Date().toISOString());
@@ -171,6 +192,15 @@ export class SessionDisk {
       // The backup may describe companion files written after it, so the
       // pairing is re-checked on the next write instead of trusted.
       this.companions.set(id, source === "gate" ? parsed.companions : null);
+      if (source === "gate" && attached.status === "attached" && attached.project.transcript) {
+        const serialized = serializeTranscript(
+          attached.project.transcript,
+          attached.project.transcriptId,
+        );
+        this.transcriptKeys.set(id, `${serialized.peakCount}\n${serialized.text}`);
+      } else {
+        this.transcriptKeys.delete(id);
+      }
       return { project: attached.project, transcriptStatus: attached.status, source };
     }
     return null;
@@ -178,7 +208,11 @@ export class SessionDisk {
 
   /** Gate only, without the transcript. Used by scans and migration checks. */
   async readGateProject(id: string): Promise<ProjectData | null> {
-    return (await this.tryParseGate(this.gatePath(id)))?.project ?? null;
+    return (
+      (await this.tryParseGate(this.gatePath(id)))?.project ??
+      (await this.tryParseGate(this.backupPath(id)))?.project ??
+      null
+    );
   }
 
   /** Move a session folder into trash and stamp its deletion time. */
@@ -190,6 +224,7 @@ export class SessionDisk {
     if (await this.fs.exists(to)) to = joinPath(this.trashRoot(), `${id}-${now}`);
     await this.fs.rename(from, to);
     this.companions.delete(id);
+    this.transcriptKeys.delete(id);
     this.gateKeys.delete(id);
     try {
       const marker = serializeTrashMarker(id, name, now);
@@ -249,6 +284,7 @@ export class SessionDisk {
     folders: string[],
     now: number,
     retentionMs: number = TRASH_RETENTION_MS,
+    migratedIds?: ReadonlySet<string>,
   ): Promise<{ retired: string[]; purged: string[] }> {
     const retired: string[] = [];
     const purged: string[] = [];
@@ -267,18 +303,23 @@ export class SessionDisk {
         const mtime = await this.fs.mtime(source);
         if (mtime === null || now - mtime < retentionMs) continue;
         try {
-          await this.fs.mkdir(backupRoot);
-          const destination = await this.uniqueBackupPath(backupRoot, entry.name, now);
           // Copy rather than rename: the fresh copy restarts the retention clock,
           // so a file that was already old when it moved is still recoverable for
           // another full window.
           const text = await this.fs.readText(source);
           if (text === null) continue;
+          if (migratedIds) {
+            const payload = JSON.parse(text) as unknown;
+            const parsed = parseProjectPayload(payload);
+            if (!migratedIds.has(parsed.id)) continue;
+          }
+          await this.fs.mkdir(backupRoot);
+          const destination = await this.uniqueBackupPath(backupRoot, entry.name, now);
           await this.fs.writeText(destination, text, false);
           await this.fs.remove(source);
           retired.push(destination);
         } catch {
-          /* Retried on the next launch. */
+          /* Unparseable or locked files are never deleted here; retried on the next launch. */
         }
       }
     }
@@ -305,12 +346,17 @@ export class SessionDisk {
   private async uniqueBackupPath(backupRoot: string, name: string, now: number): Promise<string> {
     const base = joinPath(backupRoot, name);
     if (!(await this.fs.exists(base))) return base;
-    return joinPath(backupRoot, `${name}.${now}`);
+    if (name.toLowerCase().endsWith(".tafseer")) {
+      const stem = name.slice(0, -".tafseer".length);
+      return joinPath(backupRoot, `${stem}.${now}.tafseer`);
+    }
+    return joinPath(backupRoot, `${name}.${now}.tafseer`);
   }
 
   /**
    * Walk the session folders. Gates are parsed only when the folder is new or its
-   * gate mtime changed since the index recorded it.
+   * gate mtime changed since the index recorded it. Falls back to the `.bak`
+   * generation when the primary gate is missing or unreadable.
    */
   async scanSessions(previous: SessionIndex): Promise<ScannedSession[]> {
     if (!(await this.fs.exists(this.root))) return [];
@@ -320,14 +366,20 @@ export class SessionDisk {
       if (entry.name === TRASH_DIR_NAME || entry.name === LEGACY_BACKUP_DIR_NAME) continue;
       const id = entry.name;
       const fileMtime = await this.fs.mtime(this.gatePath(id));
-      if (fileMtime === null) continue;
+      const hasBackup = fileMtime === null && (await this.fs.mtime(this.backupPath(id))) !== null;
+      if (fileMtime === null && !hasBackup) continue;
       const known = previous.entries[id];
-      if (known && known.fileMtime === fileMtime) {
+      if (fileMtime !== null && known && known.fileMtime === fileMtime) {
         scanned.push({ id, fileMtime, project: null });
         continue;
       }
-      const project = await this.readGateProject(id);
-      scanned.push({ id, fileMtime: project ? fileMtime : null, project });
+      const gate = await this.tryParseGate(this.gatePath(id));
+      if (gate) {
+        scanned.push({ id, fileMtime, project: gate.project });
+        continue;
+      }
+      const backup = await this.tryParseGate(this.backupPath(id));
+      scanned.push({ id, fileMtime: null, project: backup?.project ?? null });
     }
     return scanned;
   }

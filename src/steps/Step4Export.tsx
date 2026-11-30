@@ -214,21 +214,24 @@ export function Step4Export() {
     );
   }, [approvedClips, template, lectureName, resolution]);
 
-  const resolvedOutputDir = outputDir?.trim() || defaultOutputDirectory(sourcePath);
+  const [outputDirDraft, setOutputDirDraft] = useState(outputDir ?? "");
+  useEffect(() => {
+    setOutputDirDraft(outputDir ?? "");
+  }, [outputDir, project?.id]);
+
+  const commitOutputDirDraft = () => {
+    const normalized = normalizeOutputDir(outputDirDraft);
+    setOutputDirDraft(normalized ?? "");
+    if (normalized !== outputDir) {
+      updateExportSettings({ outputDir: normalized });
+    }
+  };
+
+  const resolvedOutputDir = outputDirDraft.trim() || defaultOutputDirectory(sourcePath);
   /** Placeholders the renderer does not know, written into the name as typed. */
   const templateTokens = useMemo(() => unknownTemplateTokens(template), [template]);
   /** Sidecar-truth folder from the SSE `start`/`done` frames, when known. */
   const sidecarOutputDir = job.outputDir?.trim() ? job.outputDir : null;
-
-  // The sidecar knows where the files really went. Recording that folder in
-  // the session means the next export goes to the same place, instead of
-  // silently falling back to the default next to the lecture.
-  useEffect(() => {
-    if (!sidecarOutputDir) return;
-    const normalized = normalizeOutputDir(sidecarOutputDir);
-    if (!normalized || normalized === outputDir) return;
-    updateExportSettings({ outputDir: normalized });
-  }, [sidecarOutputDir, outputDir, updateExportSettings]);
 
   const copyOutputPath = async () => {
     const path = sidecarOutputDir ?? resolvedOutputDir;
@@ -243,7 +246,16 @@ export function Step4Export() {
 
   const chooseOutputFolder = async () => {
     const folder = await openDirectory("Choose the output folder");
-    if (folder) updateExportSettings({ outputDir: folder });
+    if (folder) {
+      const normalized = normalizeOutputDir(folder);
+      setOutputDirDraft(normalized ?? "");
+      updateExportSettings({ outputDir: normalized });
+    }
+  };
+
+  const handleStartRender = () => {
+    commitOutputDirDraft();
+    void startRender();
   };
 
   const openOutputFolder = async () => {
@@ -450,7 +462,7 @@ export function Step4Export() {
                 // The live job is gone after a restart, so the stored history
                 // from the session's gate is shown instead.
                 const stored = project.renders?.[clip.id] ?? null;
-                const status: ClipStatus = state?.status ?? (stored ? "done" : "queued");
+                const status: ClipStatus = state?.status ?? (stored ? stored.status : "queued");
                 const outputPath = state?.outputPath ?? stored?.outputPath ?? null;
                 const srtPath = state?.srtPath ?? stored?.srtPath ?? null;
                 const encoder = state?.encoder ?? stored?.encoder ?? null;
@@ -694,10 +706,14 @@ export function Step4Export() {
               <div className="flex items-center gap-2">
                 <Input
                   id="output-dir"
-                  value={outputDir ?? ""}
-                  onChange={(event) =>
-                    updateExportSettings({ outputDir: event.target.value || null })
-                  }
+                  value={outputDirDraft}
+                  onChange={(event) => setOutputDirDraft(event.target.value)}
+                  onBlur={commitOutputDirDraft}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.currentTarget.blur();
+                    }
+                  }}
                   placeholder={resolvedOutputDir || L("Choose a folder")}
                   spellCheck={false}
                   className="font-mono text-xs"
@@ -712,7 +728,7 @@ export function Step4Export() {
                 </Button>
               </div>
               <p className="text-xs leading-relaxed text-muted-foreground">
-                {outputDir?.trim()
+                {outputDirDraft.trim()
                   ? "Files are written to this folder."
                   : subtitleOnly
                     ? L("Empty — files go to the exports folder next to the clip.")
@@ -801,7 +817,7 @@ export function Step4Export() {
                 {L("Cancel render")}
               </Button>
             ) : (
-              <Button className="w-full gap-2" onClick={startRender}>
+              <Button className="w-full gap-2" onClick={handleStartRender}>
                 <Play className="size-4" />
                 Render {approvedClips.length} clip{approvedClips.length === 1 ? "" : "s"}
               </Button>
@@ -891,7 +907,7 @@ export function Step4Export() {
             {L("Back to subtitles")}
           </Button>
           {job.status === "done" ? (
-            <Button variant="secondary" size="sm" className="gap-1.5" onClick={startRender}>
+            <Button variant="secondary" size="sm" className="gap-1.5" onClick={handleStartRender}>
               <RotateCw className="size-3.5" />
               {L("Render again")}
             </Button>

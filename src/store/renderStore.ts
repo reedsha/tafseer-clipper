@@ -16,7 +16,7 @@ import {
   type RenderEvent,
   type RenderInsert,
 } from "@/lib/api";
-import { defaultOutputDirectory } from "@/lib/filenameTemplate";
+import { defaultOutputDirectory, normalizeOutputDir } from "@/lib/filenameTemplate";
 import { formatClock } from "@/lib/format";
 import type { MediaInsert, SubtitleCue } from "@/lib/projectTypes";
 import { buildCuesFromTranscript } from "@/lib/subtitleCues";
@@ -106,6 +106,26 @@ function toRenderCues(
     });
   }
   return { cues: valid, skipped };
+}
+
+/**
+ * Record the actual output folder used by the sidecar once per batch so the
+ * next export goes to the same folder without fighting edits in Step 4.
+ */
+function recordOutputDir(projectId: string, dir: string | null | undefined): void {
+  const normalized = normalizeOutputDir(dir);
+  if (!normalized) return;
+  const store = useProjectStore.getState();
+  if (store.project?.id === projectId) {
+    if (store.project.export.outputDir !== normalized) {
+      store.updateExportSettings({ outputDir: normalized });
+    }
+    return;
+  }
+  void projectStorage.mergeInto(projectId, (state) => {
+    if (state.export.outputDir === normalized) return state;
+    return { ...state, export: { ...state.export, outputDir: normalized } };
+  });
 }
 
 /**
@@ -336,6 +356,7 @@ export const useRenderStore = create<RenderState>()((set) => ({
       if (runId !== activeRunId) return;
 
       if (event.event === "start") {
+        recordOutputDir(current.id, event.outputDir);
         set((state) => ({
           job: {
             ...state.job,
@@ -466,6 +487,7 @@ export const useRenderStore = create<RenderState>()((set) => ({
       }
 
       if (event.event === "done") {
+        recordOutputDir(current.id, event.outputDir);
         const failed = event.failedClips ?? useRenderStore.getState().job.failed;
         set((state) => ({
           job: {

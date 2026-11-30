@@ -203,7 +203,8 @@ export async function runLegacyMigration(
 
 /**
  * Comparison key for verification. Waveform peaks are stored as Float32, so both
- * sides are rounded the same way before comparing.
+ * sides are rounded the same way before comparing, and scratch `audioPath` is
+ * cleared to match the serialized gate.
  */
 export function canonicalMigrationKey(project: ProjectData): string {
   const transcript = project.transcript
@@ -212,7 +213,7 @@ export function canonicalMigrationKey(project: ProjectData): string {
         peaks: project.transcript.peaks?.map((value) => Math.fround(value)),
       }
     : project.transcript;
-  return JSON.stringify({ ...project, transcript });
+  return JSON.stringify({ ...project, transcript, audioPath: null });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

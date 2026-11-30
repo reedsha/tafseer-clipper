@@ -985,6 +985,7 @@ export function globalConfigSource(): GlobalConfigSource {
     subtitleMaxLines: state.editor.subtitleMaxLines,
     language: state.editor.language,
     glossary: state.glossary.map((entry) => ({ ...entry })),
+    stylePresetId: state.activePresetId,
   };
 }
 

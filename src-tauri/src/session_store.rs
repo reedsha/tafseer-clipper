@@ -79,11 +79,13 @@ pub fn backup_path_for(target: &Path) -> PathBuf {
     target.with_file_name(name)
 }
 
-/// Atomically replaces `target` with `bytes`. The bytes go to a sibling temp
-/// file that is fsynced and then moved over `target`, so a reader sees either
-/// the old or the new contents. With `keep_backup`, the current contents are
+/// Atomically replaces `target` by invoking `populate` to write a sibling temp
+/// file and moving it over `target`. With `keep_backup`, the current contents are
 /// first copied to `backup_path_for(target)`, replacing the previous backup.
-pub fn atomic_write(target: &Path, bytes: &[u8], keep_backup: bool) -> Result<(), String> {
+pub fn atomic_write_file<F>(target: &Path, keep_backup: bool, populate: F) -> Result<(), String>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
     let parent = target
         .parent()
         .ok_or_else(|| "Target path has no parent directory".to_string())?;
@@ -107,14 +109,7 @@ pub fn atomic_write(target: &Path, bytes: &[u8], keep_backup: bool) -> Result<()
         .unwrap_or(0);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
 
-    let write_res = (|| -> Result<(), String> {
-        let mut file = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
-        file.write_all(bytes).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
+    if let Err(err) = populate(&tmp_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -161,6 +156,31 @@ pub fn atomic_write(target: &Path, bytes: &[u8], keep_backup: bool) -> Result<()
     }
 
     Ok(())
+}
+
+/// Atomically replaces `target` with `bytes`. The bytes go to a sibling temp
+/// file that is fsynced and then moved over `target`, so a reader sees either
+/// the old or the new contents. With `keep_backup`, the current contents are
+/// first copied to `backup_path_for(target)`, replacing the previous backup.
+pub fn atomic_write(target: &Path, bytes: &[u8], keep_backup: bool) -> Result<(), String> {
+    atomic_write_file(target, keep_backup, |tmp_path| {
+        let mut file = std::fs::File::create(tmp_path).map_err(|e| e.to_string())?;
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
+/// Stream-copies `source` into `target` through a sibling temp file so large
+/// media files are never buffered whole in memory.
+pub fn atomic_copy_file(source: &Path, target: &Path) -> Result<(), String> {
+    atomic_write_file(target, false, |tmp_path| {
+        let mut src = std::fs::File::open(source).map_err(|e| e.to_string())?;
+        let mut dst = std::fs::File::create(tmp_path).map_err(|e| e.to_string())?;
+        std::io::copy(&mut src, &mut dst).map_err(|e| e.to_string())?;
+        dst.sync_all().map_err(|e| e.to_string())?;
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -333,6 +353,19 @@ mod tests {
 
         assert_eq!(std::fs::read(&target).unwrap(), b"{}");
         assert!(!backup_path_for(&target).exists());
+        assert!(temp_leftovers(target.parent().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn atomic_copy_file_copies_bytes_without_temp_leftovers() {
+        let scratch = ScratchDir::new("copy-file");
+        let source = scratch.path().join("clip.mp4");
+        let target = scratch.path().join("assets").join("clip-copy.mp4");
+        let payload = vec![42u8; 64 * 1024];
+        std::fs::write(&source, &payload).unwrap();
+
+        atomic_copy_file(&source, &target).expect("atomic copy");
+        assert_eq!(std::fs::read(&target).unwrap(), payload);
         assert!(temp_leftovers(target.parent().unwrap()).is_empty());
     }
 }

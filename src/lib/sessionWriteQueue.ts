@@ -150,12 +150,11 @@ export function createSessionWriteQueue(options: SessionWriteQueueOptions): Sess
             snapshot ??
             (mergeCount > 0 && options.load ? await options.load(projectId) : null);
           if (!base) {
-            // Nothing to merge into: the session does not exist. Drop the work
-            // instead of writing a state we do not have.
+            // Nothing to merge into: the session does not exist. Drop only the
+            // attempted merges; preserve any snapshot or merge queued while loading.
             if (mergeCount > 0) options.onDropped?.(projectId);
-            work.merges.length = 0;
-            work.snapshot = null;
-            if (latest.get(projectId) === work && work.merges.length === 0) {
+            work.merges.splice(0, mergeCount);
+            if (!work.snapshot && work.merges.length === 0) {
               latest.delete(projectId);
             }
           } else {
@@ -180,7 +179,7 @@ export function createSessionWriteQueue(options: SessionWriteQueueOptions): Sess
           }
         } catch (error) {
           options.onFailed?.(projectId, error);
-          scheduleRetry(projectId);
+          if (latest.has(projectId)) scheduleRetry(projectId);
         } finally {
           inFlight = null;
         }

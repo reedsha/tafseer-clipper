@@ -136,6 +136,25 @@ test.describe("session config snapshot", () => {
     expect(normalizeProjectConfig(null, defaultProjectConfig())).toBeNull();
   });
 
+  test("omitted bold and autoPad preserve their fallback defaults instead of flipping to true", () => {
+    const defaults = defaultProjectConfig();
+    const parsed = normalizeProjectConfig({ arabic: {}, thai: {} }, defaults);
+    expect(parsed?.arabic.bold).toBe(false);
+    expect(parsed?.thai.bold).toBe(false);
+    expect(parsed?.autoPad).toBe(true);
+
+    const falseFallback = { ...defaults, autoPad: false };
+    expect(normalizeProjectConfig({}, falseFallback)?.autoPad).toBe(false);
+  });
+
+  test("seedProjectConfig preserves stylePresetId when supplied", () => {
+    const config = seedProjectConfig({
+      ...globalConfigFrom(GLOBALS),
+      stylePresetId: "large-thai",
+    });
+    expect(config.stylePresetId).toBe("large-thai");
+  });
+
   test("only enabled glossary pairs with a match text are applied", () => {
     const config = seedProjectConfig(globalConfigFrom(GLOBALS));
     expect(glossaryPairs(config)).toEqual({ "อัลเลาะห์": "อัลลอฮฺ" });

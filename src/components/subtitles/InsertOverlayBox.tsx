@@ -72,11 +72,11 @@ export function InsertOverlayBox({
 
   // A relative path (`assets/<name>`) belongs to the session folder, so it is
   // resolved against it before it can be previewed.
+  const sessionId = useProjectStore((state) => state.project?.id ?? null);
   const [src, setSrc] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      const sessionId = useProjectStore.getState().project?.id ?? null;
       const absolute = await resolveInsertPath(sessionId, insert.path);
       if (cancelled) return;
       setSrc(toMediaSrc(absolute));
@@ -84,7 +84,7 @@ export function InsertOverlayBox({
     return () => {
       cancelled = true;
     };
-  }, [insert.path]);
+  }, [insert.path, sessionId]);
 
   useEffect(() => {
     commitRef.current = onCommitRect;

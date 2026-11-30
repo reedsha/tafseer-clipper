@@ -565,8 +565,28 @@ export function Step3Subtitles() {
   const maxLines = sessionConfig.subtitleMaxLines;
   const language = sessionConfig.language;
   const presets = useSettingsStore((state) => state.presets);
-  const activePresetId = useSettingsStore((state) => state.activePresetId);
-  const applyPreset = useSettingsStore((state) => state.applyPreset);
+  const globalActivePresetId = useSettingsStore((state) => state.activePresetId);
+  const applyPresetGlobally = useSettingsStore((state) => state.applyPreset);
+  const activePresetId = project?.config
+    ? (project.config.stylePresetId ?? null)
+    : globalActivePresetId;
+
+  const applyPreset = useCallback(
+    (presetId: string) => {
+      const preset = presets.find((item) => item.id === presetId);
+      if (!preset) return;
+      if (useProjectStore.getState().project) {
+        updateProjectConfig({
+          arabic: { ...preset.arabic },
+          thai: { ...preset.thai },
+          stylePresetId: preset.id,
+        });
+        return;
+      }
+      applyPresetGlobally(preset.id);
+    },
+    [presets, updateProjectConfig, applyPresetGlobally],
+  );
 
   const openConfig = useUiStore((state) => state.openConfig);
   const settingsOpen = useUiStore((state) => state.settingsOpen);
@@ -1089,8 +1109,11 @@ export function Step3Subtitles() {
   useEffect(() => {
     lastTextEditRef.current = null;
     // The session remembers where the editor was in each clip, so returning to
-    // a clip puts the playhead back where it was left.
-    const saved = selectedClipId ? project?.view?.[selectedClipId] : undefined;
+    // a clip puts the playhead back where it was left. Read via getState() so
+    // debounced view saves never re-run this transport reset mid-edit.
+    const saved = selectedClipId
+      ? useProjectStore.getState().project?.view?.[selectedClipId]
+      : undefined;
     setActiveCueId(saved?.activeCueId ?? null);
     setSelectedInsertId(null);
     setInsertPopoverOpen(false);
@@ -1100,18 +1123,27 @@ export function Step3Subtitles() {
     setRibbonZoom(1);
     monitorRef.current?.pause();
     monitorRef.current?.setPlaybackRate(1);
-  }, [selectedClipId, project?.view]);
+  }, [selectedClipId]);
 
-  /* Park the monitor on the first line (or the clip's first frame) once the
-     cue list for this clip is known. Editing text does not re-seek: the key is
+  /* Park the monitor on the saved playhead, or on the first line once the cue
+     list for this clip is known. Editing text does not re-seek: the key is
      the clip plus its first cue id. */
   useEffect(() => {
     if (!selectedClip) return;
     const key = `${selectedClip.id}:${cues[0]?.id ?? "empty"}`;
     if (seekKeyRef.current === key) return;
     seekKeyRef.current = key;
-    monitorRef.current?.seekTo(selectedClip.start + (cues[0]?.start ?? 0) + 0.05);
-    setPlayhead(cues[0]?.start ?? 0);
+    const saved = useProjectStore.getState().project?.view?.[selectedClip.id];
+    const clipLen = Math.max(0, selectedClip.end - selectedClip.start);
+    const hasSaved =
+      typeof saved?.playhead === "number" && Number.isFinite(saved.playhead);
+    const initialPlayhead = hasSaved
+      ? Math.min(clipLen, Math.max(0, saved.playhead as number))
+      : (cues[0]?.start ?? 0);
+    monitorRef.current?.seekTo(
+      selectedClip.start + initialPlayhead + (hasSaved ? 0 : 0.05),
+    );
+    setPlayhead(initialPlayhead);
   }, [selectedClip, cues]);
 
   /* Remember where the editor was, so returning to the clip restores it. The
@@ -1547,6 +1579,9 @@ export function Step3Subtitles() {
         let ownedPath: string | null = null;
         try {
           ownedPath = await ownSessionAsset(projectNow.id, pick);
+          if (ownedPath && pick.path.startsWith("blob:")) {
+            URL.revokeObjectURL(pick.path);
+          }
         } catch (error) {
           toast.error("Could not store the media", {
             description: `${pick.name}: ${error instanceof Error ? error.message : String(error)}`,
@@ -1804,6 +1839,9 @@ export function Step3Subtitles() {
       let ownedPath: string | null = null;
       try {
         ownedPath = await ownSessionAsset(projectNow.id, pick);
+        if (ownedPath && pick.path.startsWith("blob:")) {
+          URL.revokeObjectURL(pick.path);
+        }
       } catch (error) {
         toast.error("Could not store the media", {
           description: `${pick.name}: ${error instanceof Error ? error.message : String(error)}`,
@@ -1960,16 +1998,28 @@ export function Step3Subtitles() {
             if (blob.type.startsWith("image/") || classifyInsertFile(blob.name) === "image") {
               // A pasted blob only lives as long as this page, so it is
               // materialized into the session's assets folder.
+              const imgExt = blob.type.toLowerCase().includes("jpeg")
+                ? "jpg"
+                : blob.type.toLowerCase().includes("webp")
+                  ? "webp"
+                  : blob.type.toLowerCase().includes("gif")
+                    ? "gif"
+                    : "png";
               picks.push({
                 path: URL.createObjectURL(blob),
-                name: blob.name || "pasted-image.png",
+                name: blob.name || `pasted-image.${imgExt}`,
                 kind: "image",
                 file: blob,
               });
             } else if (blob.type.startsWith("video/") || classifyInsertFile(blob.name) === "video") {
+              const vidExt = blob.type.toLowerCase().includes("webm")
+                ? "webm"
+                : blob.type.toLowerCase().includes("quicktime")
+                  ? "mov"
+                  : "mp4";
               picks.push({
                 path: URL.createObjectURL(blob),
-                name: blob.name || "pasted-video.mp4",
+                name: blob.name || `pasted-video.${vidExt}`,
                 kind: "video",
                 file: blob,
               });

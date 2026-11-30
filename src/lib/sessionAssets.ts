@@ -15,7 +15,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 import { isTauriRuntime } from "./media";
 import { sessionFolderPath } from "./projectStorage";
-import { isSafeSessionId } from "./sessionLayout";
+import { isSafeSessionId, joinPath } from "./sessionLayout";
 
 /** A relative path inside the session folder. */
 export function isSessionAssetPath(path: string | null | undefined): boolean {
@@ -82,8 +82,14 @@ export async function ownSessionAsset(
 ): Promise<string | null> {
   if (!sessionId || !isTauriRuntime() || !isSafeSessionId(sessionId)) return null;
 
-  // A file the platform already put on disk is copied, not re-encoded.
-  const diskPath = (pick.file as (File & { path?: string }) | undefined)?.path ?? null;
+  // Desktop dialogs, native drops, and Explorer pastes supply a local disk
+  // path without a File object; copy it straight into the session's `assets/`.
+  const trimmedPath = pick.path.trim();
+  const diskPath =
+    (pick.file as (File & { path?: string }) | undefined)?.path ??
+    (!pick.file && trimmedPath && !/^(blob:|data:|https?:|assets\/)/i.test(trimmedPath)
+      ? trimmedPath
+      : null);
   if (diskPath) {
     return importSessionAssetFile(sessionId, diskPath);
   }
@@ -98,9 +104,9 @@ export async function ownSessionAsset(
  * The absolute path of an insert, so the preview and the renderer can open it.
  *
  * A relative path (`assets/<name>`) belongs to the session folder and is
- * resolved against it. An absolute path is already a real file. A `blob:` URL
- * has no path at all: it only works for the page that made it, so it is
- * reported as unresolved rather than silently pointing nowhere.
+ * resolved against it. An absolute path is already a real file. A `blob:`/`data:`
+ * URL only lives for the current browser tab: the desktop app refuses it (it
+ * owns files on disk), while the plain-browser build previews it directly.
  */
 export async function resolveInsertPath(
   sessionId: string | null,
@@ -109,12 +115,14 @@ export async function resolveInsertPath(
   if (!path) return null;
   const trimmed = path.trim();
   if (!trimmed) return null;
-  if (/^(blob:|data:)/i.test(trimmed)) return null;
+  if (/^(blob:|data:)/i.test(trimmed)) {
+    return isTauriRuntime() ? null : trimmed;
+  }
   if (isSessionAssetPath(trimmed)) {
     if (!sessionId) return null;
     const folder = await sessionFolderPath(sessionId);
     if (!folder) return null;
-    return `${folder}/${trimmed.replace(/\//g, "\\")}`;
+    return joinPath(folder, ...trimmed.split("/"));
   }
   return trimmed;
 }

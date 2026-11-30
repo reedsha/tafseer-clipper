@@ -12,10 +12,13 @@
 import { expect, test } from "@playwright/test";
 
 import {
+  CLIP1_ID,
   EXPECTED_FILE_NAME,
+  PROJECT,
   PROJECT_NAME,
   SSE_RENDER_BODY,
   THAI_CUE,
+  seedProjectFile,
   seedResumableProject,
 } from "./fixtures";
 
@@ -117,5 +120,69 @@ test.describe("project flow", () => {
     await expect(page.getByRole("button", { name: "Copy path" })).toBeVisible();
     // No clip may be left queued after the terminal `done` event.
     await expect(page.getByText("Queued", { exact: true })).toBeHidden();
+  });
+
+  test("Step 3 preset changes affect open sessions and Step 4 output folder stays editable", async ({
+    page,
+  }) => {
+    await seedResumableProject(page);
+    await page.goto("/");
+
+    const sidebar = page.getByRole("complementary", { name: "Sessions" });
+    await sidebar.getByRole("button", { name: new RegExp(PROJECT_NAME) }).first().click();
+    await expect(page.getByRole("heading", { name: "Find clips" })).toBeVisible();
+
+    await page.getByRole("button", { name: "Approve", exact: true }).first().click();
+    await expect(page.getByRole("button", { name: "Approved", exact: true }).first()).toBeVisible();
+
+    await page.getByRole("button", { name: /3\. Subtitles/ }).click();
+    await expect(page.getByRole("heading", { name: "Subtitles" })).toBeVisible();
+
+    // Switch style preset in Step 3 popover and verify the open session adopts it.
+    await page.getByRole("button", { name: "Studio default" }).click();
+    await page.getByRole("combobox", { name: "Subtitle style" }).click();
+    await page.getByRole("option", { name: "Clean white on dark" }).click();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("button", { name: "Clean white on dark" })).toBeVisible();
+
+    // Continue to Step 4 and verify output folder allows spaces & backslashes and normalizes on blur.
+    await page.getByRole("button", { name: "Continue to export" }).click();
+    await expect(page.getByRole("heading", { name: "Export", exact: true })).toBeVisible();
+    const outputInput = page.getByLabel("Output folder");
+    await outputInput.fill("C:\\My Clips\\");
+    await expect(outputInput).toHaveValue("C:\\My Clips\\");
+    await outputInput.blur();
+    await expect(outputInput).toHaveValue("C:\\My Clips");
+  });
+
+  test("Step 4 displays failed persisted renders as Failed with error detail", async ({
+    page,
+  }) => {
+    await seedProjectFile(page, {
+      ...PROJECT,
+      step: 4,
+      clips: PROJECT.clips.map((clip, index) =>
+        index === 0 ? { ...clip, approved: true } : clip,
+      ),
+      renders: {
+        [CLIP1_ID]: {
+          status: "error",
+          renderedAt: 1700000000000,
+          outputPath: null,
+          srtPath: null,
+          encoder: null,
+          detail: "Disk full during previous batch",
+        },
+      },
+    });
+    await page.goto("/");
+
+    const sidebar = page.getByRole("complementary", { name: "Sessions" });
+    await sidebar.getByRole("button", { name: new RegExp(PROJECT_NAME) }).first().click();
+    await expect(page.getByRole("heading", { name: "Export", exact: true })).toBeVisible();
+
+    const queueRow = page.locator("li").filter({ hasText: "The patience of Ayyub" }).first();
+    await expect(queueRow.getByText("Failed", { exact: true })).toBeVisible();
+    await expect(queueRow.getByText("Disk full during previous batch")).toBeVisible();
   });
 });

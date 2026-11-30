@@ -390,6 +390,7 @@ fn atomic_replace_file(target: &Path, contents: &str) -> Result<(), String> {
 }
 
 const MAX_CLIPBOARD_ASSET_BYTES: usize = 50 * 1024 * 1024;
+const MAX_SESSION_ASSET_FILE_BYTES: u64 = 500 * 1024 * 1024;
 
 fn sanitize_asset_project_id(project_id: &str) -> String {
     let cleaned: String = project_id
@@ -402,56 +403,6 @@ fn sanitize_asset_project_id(project_id: &str) -> String {
     } else {
         cleaned
     }
-}
-
-fn normalize_asset_extension(extension: &str) -> Result<&'static str, String> {
-    match extension.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
-        "png" => Ok("png"),
-        "jpg" | "jpeg" => Ok("jpg"),
-        "webp" => Ok("webp"),
-        other => Err(format!("Unsupported clipboard image format: {other}")),
-    }
-}
-
-fn save_clipboard_asset_to_root(
-    base_dir: &Path,
-    project_id: &str,
-    extension: &str,
-    bytes: &[u8],
-) -> Result<String, String> {
-    if bytes.is_empty() {
-        return Err("Clipboard image is empty".to_string());
-    }
-    if bytes.len() > MAX_CLIPBOARD_ASSET_BYTES {
-        return Err("Clipboard image exceeds the 50 MB limit".to_string());
-    }
-    let ext = normalize_asset_extension(extension)?;
-    let safe_project = sanitize_asset_project_id(project_id);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let target = base_dir
-        .join("assets")
-        .join(safe_project)
-        .join(format!("paste-{nanos}-{}.{ext}", std::process::id()));
-    session_store::atomic_write(&target, bytes, false)?;
-    target
-        .to_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| "Saved asset path is not valid UTF-8".to_string())
-}
-
-/// Save raw pasted image bytes into `%LOCALAPPDATA%\Tafseer Clipper\assets\<projectId>/`.
-#[tauri::command]
-fn save_clipboard_asset(
-    app: tauri::AppHandle,
-    project_id: String,
-    extension: String,
-    bytes: Vec<u8>,
-) -> Result<String, String> {
-    let root = local_app_data_dir(&app).join("Tafseer Clipper");
-    save_clipboard_asset_to_root(&root, &project_id, &extension, &bytes)
 }
 
 #[cfg(windows)]
@@ -570,34 +521,32 @@ fn write_session_bytes_atomic(
     session_store::atomic_write(&target, &bytes, false)
 }
 
-/// Media the app may own inside a session folder.
-const INSERT_ASSET_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "webp", "gif", "mp4", "mov", "mkv", "webm", "avi", "m4v",
-];
-
 /// The extension of an imported media file, or an error naming the problem.
 fn normalize_insert_asset_extension(extension: &str) -> Result<&'static str, String> {
     let cleaned = extension
         .trim()
         .trim_start_matches('.')
         .to_ascii_lowercase();
-    INSERT_ASSET_EXTENSIONS
+    session_bundle::INSERT_ASSET_EXTENSIONS
         .iter()
         .find(|candidate| **candidate == cleaned)
         .copied()
         .ok_or_else(|| format!("Unsupported media format: {cleaned}"))
 }
 
+/// Validate a session id before turning it into a folder under `projects/`.
+fn validated_session_dir(root: &Path, session_id: &str) -> Result<PathBuf, String> {
+    let safe = sanitize_asset_project_id(session_id);
+    if session_id.is_empty() || safe != session_id {
+        return Err("Session id cannot be used as a folder name".to_string());
+    }
+    Ok(root.join(safe))
+}
+
 /// The `assets` folder of one session, inside the projects root.
 fn session_assets_dir(app: &tauri::AppHandle, project_id: &str) -> Result<PathBuf, String> {
     let root = session_projects_root(app)?;
-    let safe = sanitize_asset_project_id(project_id);
-    // The session folder is named after the session id, so a sanitized id that
-    // differs from the original would put the assets in the wrong folder.
-    if safe != project_id {
-        return Err("Session id cannot be used as a folder name".to_string());
-    }
-    Ok(root.join(safe).join("assets"))
+    Ok(validated_session_dir(&root, project_id)?.join("assets"))
 }
 
 /// A file name for an imported asset: readable, unique, and safe on disk.
@@ -664,9 +613,15 @@ fn import_session_asset_file(
             .and_then(|ext| ext.to_str())
             .unwrap_or(""),
     )?;
-    let bytes = std::fs::read(&source).map_err(|error| error.to_string())?;
-    if bytes.len() > MAX_CLIPBOARD_ASSET_BYTES {
-        return Err("The media file exceeds the 50 MB limit".to_string());
+    let metadata = std::fs::metadata(&source).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("The selected media path is not a file".to_string());
+    }
+    if metadata.len() == 0 {
+        return Err("The media file is empty".to_string());
+    }
+    if metadata.len() > MAX_SESSION_ASSET_FILE_BYTES {
+        return Err("The media file exceeds the 500 MB limit".to_string());
     }
     let dir = session_assets_dir(&app, &project_id)?;
     let file_name = asset_file_name(
@@ -676,32 +631,55 @@ fn import_session_asset_file(
             .unwrap_or("asset"),
         extension,
     );
-    session_store::atomic_write(&dir.join(&file_name), &bytes, false)?;
+    session_store::atomic_copy_file(&source, &dir.join(&file_name))?;
     Ok(format!("assets/{file_name}"))
 }
 
 /// The font files that travel with a session.
 ///
-/// The renderer resolves the font families the session's styles use to the
-/// actual files in the app's font directory, so the file names here are exact
-/// rather than guessed from the family name.
-fn collect_font_files(font_paths: &[String]) -> Vec<session_bundle::BundleFile> {
-    let mut files = Vec::new();
+/// Only `.ttf`/`.otf` files inside `fonts_dir` are accepted and deduplicated by
+/// file name, so a session bundle can never exfiltrate unrelated files.
+fn collect_font_files(
+    font_paths: &[String],
+    fonts_dir: &Path,
+) -> Vec<session_bundle::BundleFile> {
+    let Ok(fonts_root) = std::fs::canonicalize(fonts_dir) else {
+        return Vec::new();
+    };
+    let mut by_name = std::collections::BTreeMap::new();
     for path in font_paths {
-        let source = PathBuf::from(path);
-        if !source.is_file() {
-            continue;
-        }
-        let Some(name) = source.file_name().and_then(|name| name.to_str()) else {
+        let Ok(canon) = std::fs::canonicalize(path) else {
             continue;
         };
-        files.push(session_bundle::BundleFile {
-            source: source.clone(),
-            name: name.to_string(),
-        });
+        if !canon.starts_with(&fonts_root) || !canon.is_file() {
+            continue;
+        }
+        let ext_ok = canon
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                session_bundle::ALLOWED_FONT_EXTENSIONS
+                    .iter()
+                    .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+            });
+        if !ext_ok {
+            continue;
+        }
+        let Some(name) = canon
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        by_name
+            .entry(name.clone())
+            .or_insert_with(|| session_bundle::BundleFile {
+                source: canon,
+                name,
+            });
     }
-    files.sort_by(|a, b| a.name.cmp(&b.name));
-    files
+    by_name.into_values().collect()
 }
 
 /// Renderer → shell: write a session bundle (`.tafseer.zip`).
@@ -718,7 +696,7 @@ fn export_session_bundle(
     font_paths: Vec<String>,
 ) -> Result<(), String> {
     let root = session_projects_root(&app)?;
-    let session_dir = root.join(&session_id);
+    let session_dir = validated_session_dir(&root, &session_id)?;
     if !session_dir.is_dir() {
         return Err("That session is no longer on disk.".to_string());
     }
@@ -746,20 +724,33 @@ fn export_session_bundle(
         if let Ok(entries) = std::fs::read_dir(&assets) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_file() {
-                    files.push(session_bundle::BundleFile {
-                        source: path.clone(),
-                        name: format!(
-                            "assets/{}",
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ),
-                    });
+                if !path.is_file() {
+                    continue;
                 }
+                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let ext_ok = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        session_bundle::INSERT_ASSET_EXTENSIONS
+                            .iter()
+                            .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+                    });
+                if file_name.starts_with('.') || !ext_ok {
+                    continue;
+                }
+                files.push(session_bundle::BundleFile {
+                    source: path.clone(),
+                    name: format!("assets/{file_name}"),
+                });
             }
         }
     }
 
-    let fonts = collect_font_files(&font_paths);
+    let fonts_dir = sidecar_paths(&app).fonts_dir;
+    let fonts = collect_font_files(&font_paths, &fonts_dir);
     let manifest = session_bundle::BundleManifest {
         app: "Tafseer Clipper".to_string(),
         schema_version: 2,
@@ -793,9 +784,10 @@ fn import_session_bundle(
     app: tauri::AppHandle,
     source_path: String,
 ) -> Result<ImportedBundle, String> {
-    let bundle = session_bundle::read_bundle(&PathBuf::from(&source_path))?;
+    let mut bundle = session_bundle::read_bundle(&PathBuf::from(&source_path))?;
     let root = session_projects_root(&app)?;
     let session_id = uuid_v4();
+    session_bundle::rewrite_gate_session_id(&mut bundle, &session_id)?;
     let session_dir = root.join(&session_id);
     session_bundle::write_into_session(&bundle, &session_dir)?;
 
@@ -803,7 +795,13 @@ fn import_session_bundle(
     // session renders with the same faces. Their paths are returned so the
     // renderer can register them with the engine.
     let fonts_dir = sidecar_paths(&app).fonts_dir;
-    let font_names = session_bundle::write_fonts(&bundle, &fonts_dir)?;
+    let font_names = match session_bundle::write_fonts(&bundle, &fonts_dir) {
+        Ok(names) => names,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&session_dir);
+            return Err(error);
+        }
+    };
     let fonts: Vec<String> = font_names
         .iter()
         .map(|name| fonts_dir.join(name).to_string_lossy().to_string())
@@ -828,9 +826,13 @@ fn uuid_v4() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let pid = std::process::id().to_be_bytes();
     let mut bytes = [0u8; 16];
     for (index, byte) in bytes.iter_mut().enumerate() {
         *byte = ((nanos >> (index * 8)) & 0xff) as u8;
+    }
+    for index in 0..4 {
+        bytes[4 + index] ^= pid[index];
     }
     bytes[8..16].copy_from_slice(&counter.to_be_bytes());
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -916,7 +918,6 @@ pub fn run() {
             import_session_asset_file,
             export_session_bundle,
             import_session_bundle,
-            save_clipboard_asset,
             read_clipboard_file_paths,
             secrets::protect_secret,
             secrets::unprotect_secret,
@@ -1040,7 +1041,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{atomic_replace_file, save_clipboard_asset_to_root};
+    use super::{atomic_replace_file, collect_font_files, validated_session_dir};
 
     #[test]
     fn atomic_replace_creates_and_overwrites_without_temp_leftovers() {
@@ -1067,24 +1068,45 @@ mod tests {
     }
 
     #[test]
-    fn save_clipboard_asset_validates_extension_empty_and_sanitizes_project_id() {
+    fn collect_font_files_confines_to_fonts_dir_and_deduplicates() {
         let dir = std::env::temp_dir().join(format!(
-            "tafseer-clipboard-asset-test-{}",
+            "tafseer-font-collect-test-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
+        let fonts_dir = dir.join("fonts");
+        let outside_dir = dir.join("outside");
+        std::fs::create_dir_all(&fonts_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
 
-        assert!(save_clipboard_asset_to_root(&dir, "proj-1", "png", &[]).is_err());
-        assert!(save_clipboard_asset_to_root(&dir, "proj-1", "exe", b"MZ").is_err());
+        let good = fonts_dir.join("Custom.ttf");
+        let bad_ext = fonts_dir.join("notes.txt");
+        let outside = outside_dir.join("Secret.ttf");
+        std::fs::write(&good, b"ttf").unwrap();
+        std::fs::write(&bad_ext, b"txt").unwrap();
+        std::fs::write(&outside, b"ttf").unwrap();
 
-        let saved = save_clipboard_asset_to_root(&dir, "../../evil/proj_1", "PNG", b"\x89PNG\r\n")
-            .expect("valid png write");
-        let saved_path = std::path::Path::new(&saved);
-        assert!(saved_path.is_file());
-        assert!(saved_path.starts_with(dir.join("assets").join("evilproj_1")));
-        assert_eq!(saved_path.extension().and_then(|e| e.to_str()), Some("png"));
-        assert_eq!(std::fs::read(saved_path).unwrap(), b"\x89PNG\r\n");
+        let collected = collect_font_files(
+            &[
+                good.to_string_lossy().to_string(),
+                good.to_string_lossy().to_string(),
+                bad_ext.to_string_lossy().to_string(),
+                outside.to_string_lossy().to_string(),
+            ],
+            &fonts_dir,
+        );
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].name, "Custom.ttf");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validated_session_dir_rejects_traversal_and_empty_ids() {
+        let root = std::path::Path::new("/tmp/projects");
+        assert!(validated_session_dir(root, "").is_err());
+        assert!(validated_session_dir(root, "../escape").is_err());
+        assert!(validated_session_dir(root, "a/b").is_err());
+        assert!(validated_session_dir(root, "session-1_abc").is_ok());
     }
 }

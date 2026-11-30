@@ -61,10 +61,10 @@ class ProjectStorage {
    */
   private unsaved = false;
   /**
-   * Fallback for a merge whose session has no folder on disk. Set when the
-   * merge is queued, cleared once it lands.
+   * Fallbacks for merges whose session has no folder on disk. Stored as a queue
+   * per session so multiple finishing jobs never overwrite earlier callbacks.
    */
-  private readonly droppedMerges = new Map<string, (() => void) | null>();
+  private readonly droppedMerges = new Map<string, Array<() => void>>();
 
   constructor() {
     this.queue = createSessionWriteQueue({
@@ -74,9 +74,9 @@ class ProjectStorage {
       // stale in-memory copy.
       load: (projectId) => this.readForMerge(projectId),
       onDropped: (projectId) => {
-        const fallback = this.droppedMerges.get(projectId);
+        const fallbacks = this.droppedMerges.get(projectId) ?? [];
         this.droppedMerges.delete(projectId);
-        fallback?.();
+        for (const fallback of fallbacks) fallback();
       },
       onSaved: (projectId, savedAt, project) => {
         this.droppedMerges.delete(projectId);
@@ -124,7 +124,11 @@ class ProjectStorage {
   ): void {
     // The fallback is registered before the merge is queued, so a drop can
     // never race ahead of it.
-    this.droppedMerges.set(projectId, onMissing ?? null);
+    if (onMissing) {
+      const list = this.droppedMerges.get(projectId) ?? [];
+      list.push(onMissing);
+      this.droppedMerges.set(projectId, list);
+    }
     this.queue.enqueueMerge(projectId, (project) => {
       const next = merge(project);
       if (next === project) return project;
@@ -208,12 +212,25 @@ class ProjectStorage {
     return this.diskPromise;
   }
 
+  /** Record an imported session in the startup index immediately. */
+  async registerImported(project: ProjectData): Promise<void> {
+    const disk = await this.disk();
+    const fileMtime = await disk.gateMtime(project.id);
+    if (this.indexReady) {
+      this.index.entries[project.id] = entryFromProject(project, fileMtime);
+      await this.writeIndexSafely(disk);
+    } else {
+      this.bootTouched.set(project.id, project);
+    }
+  }
+
   private async persist(project: ProjectData): Promise<SessionWriteOutcome> {
     const disk = await this.disk();
     const outcome = await disk.writeSession(project);
     if (outcome === "written") {
+      const fileMtime = await disk.gateMtime(project.id);
       if (this.indexReady) {
-        this.index.entries[project.id] = entryFromProject(project, null);
+        this.index.entries[project.id] = entryFromProject(project, fileMtime);
         await this.writeIndexSafely(disk);
       } else {
         this.bootTouched.set(project.id, project);
@@ -251,7 +268,12 @@ class ProjectStorage {
             /* Unreachable folder: nothing to retire there. */
           }
         }
-        await disk.retireLegacyFiles(folders, Date.now());
+        await disk.retireLegacyFiles(
+          folders,
+          Date.now(),
+          undefined,
+          new Set(Object.keys(marker.migrated)),
+        );
       }
     } catch {
       /* Migration is retried on the next launch; the legacy files are untouched. */
@@ -264,7 +286,7 @@ class ProjectStorage {
       /* The scan failed: keep the cached index rather than dropping entries. */
     }
     for (const [projectId, project] of this.bootTouched) {
-      index.entries[projectId] = entryFromProject(project, null);
+      index.entries[projectId] = entryFromProject(project, await disk.gateMtime(projectId));
     }
     this.bootTouched.clear();
     this.index = index;

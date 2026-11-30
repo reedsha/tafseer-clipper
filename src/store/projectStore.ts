@@ -79,7 +79,10 @@ export interface ProjectState {
   transcriptStatus: "none" | "attached" | "missing" | "mismatch";
 
   createProject: (input?: CreateProjectInput) => ProjectData;
-  openProject: (project: ProjectData) => void;
+  openProject: (
+    project: ProjectData,
+    options?: { transcriptStatus?: ProjectState["transcriptStatus"] },
+  ) => void;
   closeProject: () => void;
   /** Re-probe the open project's source file; safe to call repeatedly. */
   refreshSourceStatus: () => Promise<void>;
@@ -144,11 +147,6 @@ export interface ProjectState {
   flushPendingSaves: (timeoutMs: number) => Promise<boolean>;
   /** Replace the list with the startup index, keeping the open session's entry. */
   mergeBootRecents: (list: RecentProject[]) => void;
-  /**
-   * Add a session that appeared on disk outside the normal flow (an imported
-   * bundle) to the list, so it shows up in the sidebar right away.
-   */
-  registerSession: (projectId: string, name: string) => void;
   /**
    * Remember where the editor was in a clip. This is a convenience, not an
    * edit: it never marks the session as changed, so moving the playhead does
@@ -475,11 +473,12 @@ export const useProjectStore = create<ProjectState>()(
           lastAutosaveError: null,
           lastProjectId: project.id,
           recentProjects,
+          transcriptStatus: "none",
         });
         return project;
       },
 
-      openProject: (project) => {
+      openProject: (project, options) => {
         if (get().project && get().dirty) get().autosave();
         // A task that finished while another session was visible left its result
         // in the journal; merging here is the only place those results land.
@@ -493,6 +492,8 @@ export const useProjectStore = create<ProjectState>()(
           lastAutosaveError: null,
           lastProjectId: merged.id,
           recentProjects,
+          transcriptStatus:
+            options?.transcriptStatus ?? (merged.transcript ? "attached" : "none"),
         });
         // A resumed session may point at a disconnected drive; surface that
         // immediately instead of waiting for a preview or render to fail.
@@ -508,6 +509,7 @@ export const useProjectStore = create<ProjectState>()(
           lastAutosaveError: null,
           lastProjectId: null,
           sourceStatus: "unknown",
+          transcriptStatus: "none",
         });
       },
 
@@ -697,6 +699,7 @@ export const useProjectStore = create<ProjectState>()(
               subtitles: {},
             }),
             dirty: true,
+            transcriptStatus: "attached",
           };
         }),
 
@@ -944,7 +947,11 @@ export const useProjectStore = create<ProjectState>()(
           if (!state.project || state.project.id !== projectId) return {};
           const next = mergeTaskResult(state.project, payload);
           if (next === state.project) return {};
-          return { project: touch(state.project, next), dirty: true };
+          return {
+            project: touch(state.project, next),
+            dirty: true,
+            ...(payload.kind === "transcribe" ? { transcriptStatus: "attached" as const } : {}),
+          };
         }),
 
       autosave: () => {
@@ -1000,11 +1007,8 @@ export const useProjectStore = create<ProjectState>()(
             // save of this session has landed.
             const disk = await projectStorage.loadWithStatus(projectId);
             if (disk) {
-              get().openProject(disk.project);
-              set({
-                autosavedAt: disk.project.updatedAt,
-                transcriptStatus: disk.transcriptStatus,
-              });
+              get().openProject(disk.project, { transcriptStatus: disk.transcriptStatus });
+              set({ autosavedAt: disk.project.updatedAt });
               return true;
             }
             // Fallback for a journal entry that migration could not copy (and
@@ -1012,14 +1016,18 @@ export const useProjectStore = create<ProjectState>()(
             // an empty filesystem). The next save writes it to the session folder.
             const legacy = readAutosave(projectId);
             if (!legacy) return false;
-            get().openProject(legacy);
-            set({ autosavedAt: legacy.updatedAt, transcriptStatus: "none" });
+            get().openProject(legacy, {
+              transcriptStatus: legacy.transcript ? "attached" : "none",
+            });
+            set({ autosavedAt: legacy.updatedAt });
             return true;
           }
           const local = readAutosave(projectId);
           if (!local) return false;
-          get().openProject(local);
-          set({ autosavedAt: local.updatedAt, transcriptStatus: "none" });
+          get().openProject(local, {
+            transcriptStatus: local.transcript ? "attached" : "none",
+          });
+          set({ autosavedAt: local.updatedAt });
           return true;
         } catch {
           return false;
@@ -1033,7 +1041,11 @@ export const useProjectStore = create<ProjectState>()(
         deleteAutosave(projectId);
         if (isDesktopRuntime()) {
           // Moved to trash (kept 30 days), never deleted outright.
-          void projectStorage.trash(projectId, recent?.name ?? projectId);
+          void projectStorage.trash(projectId, recent?.name ?? projectId).catch((error) => {
+            toast.error("Could not move session to trash", {
+              description: error instanceof Error ? error.message : String(error),
+            });
+          });
         }
         set((state) => {
           const recentProjects = state.recentProjects.filter((item) => item.id !== projectId);
@@ -1044,6 +1056,7 @@ export const useProjectStore = create<ProjectState>()(
               autosavedAt: null,
               dirty: false,
               lastProjectId: null,
+              transcriptStatus: "none",
             };
           }
           const lastProjectId =
@@ -1077,22 +1090,6 @@ export const useProjectStore = create<ProjectState>()(
             },
           };
         }),
-
-      registerSession: (projectId, name) => {
-        const entry: RecentProject = {
-          id: projectId,
-          name,
-          sourceFileName: null,
-          step: 1,
-          duration: null,
-          clipCount: 0,
-          updatedAt: Date.now(),
-          lastActivityAt: Date.now(),
-        };
-        set((state) => ({
-          recentProjects: upsertRecent(state.recentProjects, entry),
-        }));
-      },
 
       mergeBootRecents: (list) =>
         set((state) => {
@@ -1128,6 +1125,23 @@ export const useProjectStore = create<ProjectState>()(
             ...(singleClipMatchesName
               ? { clips: [{ ...current.clips[0], title: trimmed }] }
               : {}),
+          });
+        } else if (isDesktopRuntime()) {
+          // A closed session must also persist its rename to disk, otherwise it
+          // reverts on next restart or open.
+          projectStorage.mergeInto(projectId, (stored) => {
+            if (stored.name === trimmed) return stored;
+            const singleClipMatchesName =
+              isSubtitleOnlyProject(stored) &&
+              stored.clips.length === 1 &&
+              stored.clips[0].title === stored.name;
+            return {
+              ...stored,
+              name: trimmed,
+              ...(singleClipMatchesName
+                ? { clips: [{ ...stored.clips[0], title: trimmed }] }
+                : {}),
+            };
           });
         }
         // …and the sidebar list is updated immediately either way (the debounced
