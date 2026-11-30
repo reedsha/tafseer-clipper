@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 import { applyCutBuffer } from "../../src/lib/clipMath";
-import { serializeProject } from "../../src/lib/projectFile";
+import { parseProjectFile, serializeProject } from "../../src/lib/projectFile";
 import {
   defaultProjectConfig,
   globalConfigFrom,
@@ -168,5 +168,18 @@ test.describe("opening a session changes nothing", () => {
     // The defaults are the fallback for a session saved before the snapshot.
     expect(resolved).toEqual(globalConfigFrom(GLOBALS));
     expect(defaultProjectConfig().maxCharsPerLine).toBe(40);
+  });
+
+  test("clip skipSubtitles flag round-trips cleanly through .tafseer serialization", () => {
+    const project = makeProject({
+      clips: [
+        makeClip("c1", { skipSubtitles: true }),
+        makeClip("c2"),
+      ],
+    });
+    const parsed = parseProjectFile(serializeProject(project));
+    expect(parsed.clips[0]?.skipSubtitles).toBe(true);
+    expect(parsed.clips[1]?.skipSubtitles).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(parsed.clips[1], "skipSubtitles")).toBe(false);
   });
 });

@@ -310,8 +310,8 @@ def build_filtergraph(
     *,
     resolution: str,
     framing: str,
-    ass_path: str | Path,
-    fonts_dir: str | Path,
+    ass_path: str | Path | None = None,
+    fonts_dir: str | Path | None = None,
     inserts: tuple[InsertSpec, ...] = (),
 ) -> str:
     """Return the ``-filter_complex`` graph for one clip.
@@ -319,30 +319,36 @@ def build_filtergraph(
     ``blur-fill`` (plan default) preserves the lecture slide inside a blurred
     9:16 background; ``center-crop`` fills the frame by cropping.
     When ``inserts`` are provided, each insert is scaled/positioned into its
-    export box and overlaid before the final ``ass`` burn-in so subtitles
-    always stay on top.
+    export box and overlaid before the final ``ass`` burn-in (if any) so
+    subtitles always stay on top. When ``ass_path`` is ``None``, the ``ass``
+    burn-in stage is omitted entirely.
     """
     width, height = subtitle_gen.parse_resolution(resolution)
-    ass = (
-        f"ass=filename='{escape_filter_path(ass_path)}'"
-        f":fontsdir='{escape_filter_path(fonts_dir)}'"
-    )
+    ass: str | None = None
+    if ass_path is not None:
+        resolved_fonts = fonts_dir if fonts_dir is not None else config.fonts_dir()
+        ass = (
+            f"ass=filename='{escape_filter_path(ass_path)}'"
+            f":fontsdir='{escape_filter_path(resolved_fonts)}'"
+        )
 
     if not inserts:
         if framing == "blur-fill":
+            tail = f",{ass}" if ass is not None else ",setsar=1"
             return (
                 f"[0:v]split=2[main][bg];"
                 f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
                 f"crop={width}:{height},boxblur=20:5,setsar=1[blurred];"
                 f"[main]scale={width}:{height}:force_original_aspect_ratio=decrease:"
                 f"force_divisible_by=2:flags=lanczos,setsar=1[fg];"
-                f"[blurred][fg]overlay=(W-w)/2:(H-h)/2,{ass}[outv]"
+                f"[blurred][fg]overlay=(W-w)/2:(H-h)/2{tail}[outv]"
             )
 
         if framing == "center-crop":
+            tail = f",{ass}" if ass is not None else ""
             return (
                 f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
-                f"crop={width}:{height},setsar=1,{ass}[outv]"
+                f"crop={width}:{height},setsar=1{tail}[outv]"
             )
 
         raise RenderError(f"Unsupported framing mode '{framing}'")
@@ -411,12 +417,14 @@ def build_filtergraph(
         else:
             ox = str(bx)
             oy = str(by)
+        out_label = "[outv]" if (ass is None and idx == len(inserts) - 1) else f"[base{idx + 1}]"
         parts.append(
             f"[base{idx}][{ins_label}]overlay=x={ox}:y={oy}:shortest=0:"
-            f"eof_action=pass:enable='between(t,{ins.start:.3f},{ins.end:.3f})'[base{idx + 1}]"
+            f"eof_action=pass:enable='between(t,{ins.start:.3f},{ins.end:.3f})'{out_label}"
         )
 
-    parts.append(f"[base{len(inserts)}]{ass}[outv]")
+    if ass is not None:
+        parts.append(f"[base{len(inserts)}]{ass}[outv]")
     return ";".join(parts)
 
 
@@ -557,7 +565,7 @@ class RenderJob:
     duration: float
     resolution: str
     framing: str
-    ass_path: Path
+    ass_path: Path | None
     fonts_dir: Path
     use_nvenc: bool = True
     audio_bitrate: str = "192k"
@@ -760,7 +768,7 @@ def render(job: RenderJob) -> Iterator[dict]:
         )
     if not job.source.is_file():
         raise RenderError(f"Source video not found: {job.source}")
-    if not job.ass_path.is_file():
+    if job.ass_path is not None and not job.ass_path.is_file():
         raise RenderError(f"Subtitle file not found: {job.ass_path}")
     for ins in job.inserts:
         if not ins.path.is_file():

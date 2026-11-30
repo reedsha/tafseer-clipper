@@ -2832,7 +2832,7 @@ class _PreparedClip:
     index: int
     clip: RenderClip
     duration: float
-    ass_path: Path
+    ass_path: Path | None
     srt_path: Path | None
     output_path: Path
     inserts: tuple[renderer.InsertSpec, ...] = ()
@@ -3040,20 +3040,23 @@ def _prepare_clips(
             used_names=used_names,
         )
 
-        ass_path = work / f"{stem}.ass"
-        subtitle_gen.write_ass(
-            ass_path,
-            cues=cues,
-            resolution=body.resolution,
-            arabic_style=arabic_style,
-            thai_style=thai_style,
-            title=f"{body.project_name} - {clip.title or stem}",
-            clip_duration=duration,
-        )
+        has_subtitles = any(cue.has_arabic() or cue.has_thai() for cue in cues)
+        ass_path: Path | None = None
+        if has_subtitles:
+            ass_path = work / f"{stem}.ass"
+            subtitle_gen.write_ass(
+                ass_path,
+                cues=cues,
+                resolution=body.resolution,
+                arabic_style=arabic_style,
+                thai_style=thai_style,
+                title=f"{body.project_name} - {clip.title or stem}",
+                clip_duration=duration,
+            )
 
-        # The .srt sidecar ships next to the MP4, as toggled in Step 4.
+        # The .srt sidecar ships next to the MP4 when subtitles exist, as toggled in Step 4.
         srt_path: Path | None = None
-        if body.export_srt:
+        if body.export_srt and has_subtitles:
             srt_path = output_path.with_suffix(".srt")
             subtitle_gen.write_srt(srt_path, cues, clip_duration=duration)
 
@@ -3133,7 +3136,7 @@ def _stream_batch(
                     "end": item.clip.end,
                     "duration": item.duration,
                     "output_path": str(item.output_path),
-                    "ass_path": str(item.ass_path),
+                    "ass_path": str(item.ass_path) if item.ass_path else None,
                     "srt_path": str(item.srt_path) if item.srt_path else None,
                 }
                 for item in prepared

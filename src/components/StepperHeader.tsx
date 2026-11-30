@@ -45,11 +45,13 @@ function stepCompletion(
       return !isSubtitleOnlyProject(project) && project.clips.some((clip) => clip.approved);
     case 3: {
       const approved = project.clips.filter((clip) => clip.approved);
-      return (
-        approved.length > 0 &&
-        approved.every((clip) =>
+      if (approved.length === 0 || approved.every((clip) => clip.skipSubtitles === true)) {
+        return false;
+      }
+      return approved.every(
+        (clip) =>
+          clip.skipSubtitles === true ||
           (project.subtitles[clip.id] ?? []).some((cue) => cue.arabic || cue.thai),
-        )
       );
     }
     case 4:
@@ -79,6 +81,9 @@ export function StepperHeader() {
 
   const currentStep = project?.step ?? 1;
   const subtitleOnly = isSubtitleOnlyProject(project);
+  const approvedClips = (project?.clips ?? []).filter((clip) => clip.approved);
+  const allSubtitlesSkipped =
+    approvedClips.length > 0 && approvedClips.every((clip) => clip.skipSubtitles === true);
   const renderJob = useRenderStore((state) => state.job);
   const renderDoneForProject =
     renderJob.projectId !== null &&
@@ -121,7 +126,7 @@ export function StepperHeader() {
           {STEPS.map((step) => {
             const active = currentStep === step;
             const done = stepCompletion(step, project, renderDoneForProject);
-            const skipped = step === 2 && subtitleOnly;
+            const skipped = (step === 2 && subtitleOnly) || (step === 3 && allSubtitlesSkipped);
             const disabled = project === null && step !== 1;
             const stepButton = (
               <Button
@@ -183,13 +188,15 @@ export function StepperHeader() {
                   <Tooltip>
                     <TooltipTrigger asChild>{stepButton}</TooltipTrigger>
                     <TooltipContent side="bottom" className="max-w-64 text-xs">
-                      {L("Skipped in Subtitles-only mode — click to switch to the full workflow")}
+                      {step === 2
+                        ? L("Skipped in Subtitles-only mode — click to switch to the full workflow")
+                        : L("Subtitles skipped for all clips — click to edit or turn them back on")}
                     </TooltipContent>
                   </Tooltip>
                 ) : (
                   stepButton
                 )}
-                {!skipped ? (
+                {!(step === 2 && skipped) ? (
                   <>
                     <Separator orientation="vertical" className={cn("h-4", !active && "opacity-50")} />
                     <Tooltip>

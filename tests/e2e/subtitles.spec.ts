@@ -1783,4 +1783,299 @@ function parseClockLabel(label: string): number {
     );
     expect(pausedAfterSplit).toBe(true);
   });
+
+  test("per-clip Skip subtitles hides overlay, preserves edits, updates Step 4, and sends empty subtitles on export", async ({
+    page,
+  }) => {
+    await installFakeVideoDriver(page);
+    await page.route("https://media.example/**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        headers: { "content-length": "1024", "content-type": "video/mp4" },
+        body: "",
+      });
+    });
+
+    const base = makeStep3Project("e2e-skip-subs", "Skip subtitles lecture");
+    const clip1Id = "e2e-skip-subs-clip-1";
+    const clip2Id = "e2e-skip-subs-clip-2";
+    await seedProjectFile(page, {
+      ...base,
+      clips: [
+        {
+          id: clip1Id,
+          title: "Clip one",
+          rationale: "",
+          start: 0,
+          end: 10,
+          speechStart: 0,
+          speechEnd: 10,
+          approved: true,
+          createdAt: Date.now(),
+        },
+        {
+          id: clip2Id,
+          title: "Clip two",
+          rationale: "",
+          start: 10,
+          end: 20,
+          speechStart: 10,
+          speechEnd: 20,
+          approved: true,
+          createdAt: Date.now(),
+        },
+      ],
+      selectedClipId: clip1Id,
+      subtitles: {
+        [clip1Id]: [{ id: "c1-cue-1", start: 0, end: 3, arabic: "", thai: "ข้อความเดิมคลิปแรก" }],
+        [clip2Id]: [{ id: "c2-cue-1", start: 0, end: 3, arabic: "", thai: "ข้อความคลิปสอง" }],
+      },
+    });
+
+    await page.goto("/");
+    await page
+      .getByRole("complementary", { name: "Sessions" })
+      .getByRole("button", { name: /Skip subtitles lecture/ })
+      .first()
+      .click();
+
+    await expect(page.getByRole("heading", { name: "Subtitles" })).toBeVisible();
+
+    // Edit Clip 1's subtitle line before skipping.
+    const thaiEditor = page.locator('textarea[lang="th"]');
+    await thaiEditor.fill("ข้อความที่แก้ไว้แล้ว");
+    await thaiEditor.blur();
+
+    // Toggle Skip subtitles ON for Clip 1 only.
+    const skipSwitch = page.getByRole("switch", { name: "Skip subtitles" });
+    await skipSwitch.click();
+    await expect(skipSwitch).toHaveAttribute("aria-checked", "true");
+    await expect(page.getByText("Subtitles skipped for this clip")).toBeVisible();
+    await expect(page.locator("[data-cue-row]")).toHaveCount(0);
+    // Preview subtitle overlay is cleared while playback and Continue remain available.
+    await expect(page.getByText("ข้อความที่แก้ไว้แล้ว")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Play continuously" })).toBeEnabled();
+    await expect(page.getByRole("button", { name: "Continue to export" })).toBeEnabled();
+
+    // Clip 2 still has its normal subtitle track.
+    await page.getByRole("button", { name: /Clip two/ }).click();
+    await expect(page.getByRole("switch", { name: "Skip subtitles" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    await expect(page.locator("[data-cue-row]")).toHaveCount(1);
+    await expect(page.getByText("ข้อความคลิปสอง").first()).toBeVisible();
+
+    // Turning subtitles back on for Clip 1 restores the saved edit intact.
+    await page.getByRole("button", { name: /Clip one/ }).click();
+    await page.getByRole("button", { name: "Turn subtitles back on" }).click();
+    await expect(page.locator("[data-cue-row]")).toHaveCount(1);
+    await expect(page.locator('textarea[lang="th"]')).toHaveValue("ข้อความที่แก้ไว้แล้ว");
+
+    // Re-skip Clip 1 only and advance to Step 4.
+    await page.getByRole("switch", { name: "Skip subtitles" }).click();
+    await page.getByRole("button", { name: "Continue to export" }).click();
+    await expect(page.getByRole("heading", { name: "Export", exact: true })).toBeVisible();
+
+    const clip1Row = page.getByRole("main").locator("li").filter({ hasText: "Clip one" }).first();
+    const clip2Row = page.getByRole("main").locator("li").filter({ hasText: "Clip two" }).first();
+    await expect(clip1Row.getByText("No subtitles")).toBeVisible();
+    await expect(clip2Row.getByText("1 line")).toBeVisible();
+    await expect(page.getByText(/have no subtitles/i)).toHaveCount(0);
+    await expect(page.getByRole("checkbox", { name: "Also export .SRT file" })).toBeEnabled();
+    await expect(
+      page.getByText(/Burned-in subtitles \(1\/2\), \.SRT file, (GPU|CPU) rendering\./),
+    ).toBeVisible();
+
+    let capturedPayload: Record<string, unknown> | null = null;
+    await page.route("**/render-batch", async (route) => {
+      const corsHeaders = {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "POST, OPTIONS",
+        "access-control-allow-headers": "content-type",
+      };
+      if (route.request().method() === "OPTIONS") {
+        await route.fulfill({ status: 204, headers: corsHeaders });
+        return;
+      }
+      capturedPayload = JSON.parse(route.request().postData() || "{}") as Record<string, unknown>;
+      const clips = Array.isArray(capturedPayload.clips) ? capturedPayload.clips : [];
+      const body =
+        [
+          `event: start\ndata: ${JSON.stringify({
+            job_id: "skip-job",
+            status: "processing",
+            progress: 0,
+            clip_count: clips.length,
+            output_dir: "C:/Users/Public/Tafseer/exports",
+            clips: clips.map((_: unknown, index: number) => ({
+              index,
+              start: 0,
+              end: 10,
+              duration: 10,
+              output_path: `C:/Users/Public/Tafseer/exports/clip_${index + 1}.mp4`,
+              ass_path: index === 0 ? null : `C:/Users/Public/Tafseer/exports/clip_${index + 1}.ass`,
+              srt_path:
+                capturedPayload?.export_srt && index > 0
+                  ? `C:/Users/Public/Tafseer/exports/clip_${index + 1}.srt`
+                  : null,
+            })),
+          })}`,
+          ...clips.map(
+            (_: unknown, index: number) =>
+              `event: clip_done\ndata: ${JSON.stringify({
+                job_id: "skip-job",
+                status: "processing",
+                progress: (index + 1) / Math.max(1, clips.length),
+                clip_index: index,
+                clip_count: clips.length,
+                encoder: "libx264",
+                output_path: `C:/Users/Public/Tafseer/exports/clip_${index + 1}.mp4`,
+                srt_path:
+                  capturedPayload?.export_srt && index > 0
+                    ? `C:/Users/Public/Tafseer/exports/clip_${index + 1}.srt`
+                    : null,
+                duration: 10,
+                elapsed: 0.4,
+              })}`,
+          ),
+          `event: done\ndata: ${JSON.stringify({
+            job_id: "skip-job",
+            status: "completed",
+            progress: 1,
+            clip_count: clips.length,
+            failed_clips: 0,
+            rendered_clips: clips.length,
+            elapsed: 0.6,
+            output_dir: "C:/Users/Public/Tafseer/exports",
+          })}`,
+        ].join("\n\n") + "\n\n";
+      await route.fulfill({
+        status: 200,
+        headers: { ...corsHeaders, "content-type": "text/event-stream", "cache-control": "no-cache" },
+        body,
+      });
+    });
+
+    await page.getByRole("button", { name: "Render 2 clips" }).click();
+    await expect(page.getByText("Batch rendered")).toBeVisible();
+    expect(capturedPayload).not.toBeNull();
+    expect(capturedPayload?.export_srt).toBe(true);
+    const mixedClips = capturedPayload?.clips as Array<{ subtitles: unknown[] }>;
+    expect(mixedClips).toHaveLength(2);
+    expect(mixedClips[0].subtitles).toEqual([]);
+    expect(mixedClips[1].subtitles).toHaveLength(1);
+  });
+
+  test("skipping all clips marks Step 3 skipped, disables .SRT, and does not auto-seed on render", async ({
+    page,
+  }) => {
+    const base = makeStep3Project("e2e-skip-all", "Skip all subtitles lecture", false);
+    const clipId = "e2e-skip-all-clip";
+    await seedProjectFile(page, {
+      ...base,
+      clips: [
+        {
+          ...base.clips[0],
+          id: clipId,
+          skipSubtitles: true,
+        },
+      ],
+      selectedClipId: clipId,
+      subtitles: {},
+    });
+
+    await page.goto("/");
+    await page
+      .getByRole("complementary", { name: "Sessions" })
+      .getByRole("button", { name: /Skip all subtitles lecture/ })
+      .first()
+      .click();
+
+    await expect(page.getByText("Subtitles skipped for this clip")).toBeVisible();
+    const stepper = page.getByRole("navigation", { name: "Wizard steps" });
+    const step3Pill = stepper.getByRole("button", { name: "3. Subtitles, skipped" });
+    await expect(step3Pill).toBeVisible();
+    await expect(step3Pill.getByText("Skipped")).toBeVisible();
+
+    await page.getByRole("button", { name: "Continue to export" }).click();
+    await expect(page.getByRole("heading", { name: "Export", exact: true })).toBeVisible();
+
+    const srtCheckbox = page.getByRole("checkbox", { name: "Also export .SRT file" });
+    await expect(srtCheckbox).toBeDisabled();
+    await expect(srtCheckbox).not.toBeChecked();
+    await expect(
+      page.getByText("Subtitles are skipped for all clips — no .SRT file will be saved."),
+    ).toBeVisible();
+    await expect(page.getByText(/No subtitles, (GPU|CPU) rendering\./)).toBeVisible();
+
+    let capturedPayload: Record<string, unknown> | null = null;
+    await page.route("**/render-batch", async (route) => {
+      const corsHeaders = {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "POST, OPTIONS",
+        "access-control-allow-headers": "content-type",
+      };
+      if (route.request().method() === "OPTIONS") {
+        await route.fulfill({ status: 204, headers: corsHeaders });
+        return;
+      }
+      capturedPayload = JSON.parse(route.request().postData() || "{}") as Record<string, unknown>;
+      const body =
+        [
+          `event: start\ndata: ${JSON.stringify({
+            job_id: "skip-all-job",
+            status: "processing",
+            progress: 0,
+            clip_count: 1,
+            output_dir: "C:/Users/Public/Tafseer/exports",
+            clips: [
+              {
+                index: 0,
+                start: 0,
+                end: 10,
+                duration: 10,
+                output_path: "C:/Users/Public/Tafseer/exports/clip_1.mp4",
+                ass_path: null,
+                srt_path: null,
+              },
+            ],
+          })}`,
+          `event: clip_done\ndata: ${JSON.stringify({
+            job_id: "skip-all-job",
+            status: "processing",
+            progress: 1,
+            clip_index: 0,
+            clip_count: 1,
+            encoder: "libx264",
+            output_path: "C:/Users/Public/Tafseer/exports/clip_1.mp4",
+            srt_path: null,
+            duration: 10,
+            elapsed: 0.3,
+          })}`,
+          `event: done\ndata: ${JSON.stringify({
+            job_id: "skip-all-job",
+            status: "completed",
+            progress: 1,
+            clip_count: 1,
+            failed_clips: 0,
+            rendered_clips: 1,
+            elapsed: 0.4,
+            output_dir: "C:/Users/Public/Tafseer/exports",
+          })}`,
+        ].join("\n\n") + "\n\n";
+      await route.fulfill({
+        status: 200,
+        headers: { ...corsHeaders, "content-type": "text/event-stream", "cache-control": "no-cache" },
+        body,
+      });
+    });
+
+    await page.getByRole("button", { name: "Render 1 clip" }).click();
+    await expect(page.getByText("Batch rendered")).toBeVisible();
+    expect(capturedPayload?.export_srt).toBe(false);
+    const clips = capturedPayload?.clips as Array<{ subtitles: unknown[] }>;
+    expect(clips).toHaveLength(1);
+    expect(clips[0].subtitles).toEqual([]);
+  });
 });

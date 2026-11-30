@@ -837,6 +837,21 @@ const TH_BY_EN: Record<string, string> = {
     "อัปโหลดและถอดเสียงคลิปในขั้นที่ 1 ก่อนส่งออก",
   "Empty — files go to the exports folder next to the clip.":
     "เว้นว่าง — ไฟล์จะถูกบันทึกในโฟลเดอร์ exports ข้างไฟล์คลิป",
+
+  // Skip subtitles (Step 3 + Step 4)
+  "Skip subtitles": "ข้ามซับไตเติล",
+  "No subtitles": "ไม่มีซับไตเติล",
+  "Subtitles skipped": "ข้ามซับไตเติลแล้ว",
+  "Subtitles skipped for this clip": "ข้ามซับไตเติลสำหรับคลิปนี้",
+  "Turn subtitles back on": "เปิดใช้ซับไตเติลอีกครั้ง",
+  "This clip will export without burned-in subtitles or an .SRT file. Your subtitle lines are saved if you turn them back on. You can still set aspect ratio, framing, and media inserts on the right.":
+    "คลิปนี้จะส่งออกโดยไม่มีซับไตเติลฝังในวิดีโอและไม่มีไฟล์ .SRT บรรทัดซับไตเติลของคุณยังถูกเก็บไว้หากต้องการเปิดใช้อีกครั้ง คุณยังปรับสัดส่วน การจัดเฟรม และสื่อแทรกทางด้านขวาได้",
+  "Subtitles skipped for all clips — click to edit or turn them back on":
+    "ข้ามซับไตเติลสำหรับทุกคลิป — คลิกเพื่อแก้ไขหรือเปิดใช้อีกครั้ง",
+  "Subtitles are skipped for all clips — no .SRT file will be saved.":
+    "ข้ามซับไตเติลสำหรับทุกคลิป — จะไม่มีการบันทึกไฟล์ .SRT",
+  "Also saves a separate .SRT file next to each subtitled video.":
+    "บันทึกไฟล์ .SRT แยกต่างหากข้างวิดีโอที่มีซับไตเติลแต่ละไฟล์ด้วย",
 };
 
 let activeLocale: Locale = useSettingsStore.getState().uiLanguage;

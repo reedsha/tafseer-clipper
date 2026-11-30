@@ -79,6 +79,8 @@ export interface ProjectClip {
    * cut buffer leaves it alone (audit B11).
    */
   legacyBounds?: boolean;
+  /** Editor explicitly opted out of burned-in subtitles (and .SRT) for this clip. */
+  skipSubtitles?: boolean;
 }
 
 export interface SubtitleCue {
