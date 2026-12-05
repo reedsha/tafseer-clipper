@@ -144,6 +144,12 @@ export interface ProjectExportSettings {
   exportSrt: boolean;
   filenameTemplate: string;
   outputDir: string | null;
+  /**
+   * Render-queue selection: ids of the approved clips to render, in queue
+   * order. Absent or null means every approved clip (sessions saved before
+   * this field existed); an empty array means nothing is selected.
+   */
+  selectedClipIds?: string[] | null;
 }
 
 /**

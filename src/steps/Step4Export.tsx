@@ -144,6 +144,45 @@ export function Step4Export() {
     [project?.clips],
   );
 
+  /* --------------------------- queue selection -------------------------- */
+  // Absent/null selection means "every approved clip" (sessions saved before
+  // the field existed). An explicit list — even empty — is the editor's pick.
+  const selection = exportSettings?.selectedClipIds ?? null;
+  const selectedClips = useMemo(
+    () =>
+      selection
+        ? approvedClips.filter((clip) => selection.includes(clip.id))
+        : approvedClips,
+    [approvedClips, selection],
+  );
+  const selectedIdSet = useMemo(
+    () => new Set(selectedClips.map((clip) => clip.id)),
+    [selectedClips],
+  );
+  const allSelected = selectedClips.length === approvedClips.length;
+  /** The running batch owns its queue; selection edits wait until it ends. */
+  const selectionLocked = job.status === "running";
+
+  const setClipSelected = (clipId: string, selected: boolean) => {
+    if (selectionLocked) return;
+    const nextIds = selected
+      ? [...selectedIdSet, clipId]
+      : [...selectedIdSet].filter((id) => id !== clipId);
+    // Keep queue order; "all selected" is stored as null so clips approved
+    // later join the batch automatically.
+    const ordered = approvedClips
+      .filter((clip) => nextIds.includes(clip.id))
+      .map((clip) => clip.id);
+    updateExportSettings({
+      selectedClipIds: ordered.length === approvedClips.length ? null : ordered,
+    });
+  };
+
+  const setAllSelected = (selected: boolean) => {
+    if (selectionLocked) return;
+    updateExportSettings({ selectedClipIds: selected ? null : [] });
+  };
+
   const resolution: Resolution = exportSettings?.resolution ?? "1080x1920";
   const framing: FramingMode = exportSettings?.framing ?? "blur-fill";
   const useNvenc = exportSettings?.useNvenc ?? true;
@@ -199,9 +238,12 @@ export function Step4Export() {
       ? fileStem(project.sourceFileName)
       : (project?.name ?? "lecture");
 
+  // Names follow the submitted batch: the sidecar numbers {01} by position in
+  // the clips array, so the preview numbers the selected clips, not all
+  // approved ones.
   const plannedNames = useMemo(() => {
     const used = new Set<string>();
-    return approvedClips.map((clip, index) =>
+    return selectedClips.map((clip, index) =>
       resolveClipFileName(
         template,
         {
@@ -213,7 +255,7 @@ export function Step4Export() {
         used,
       ),
     );
-  }, [approvedClips, template, lectureName, resolution]);
+  }, [selectedClips, template, lectureName, resolution]);
 
   const [outputDirDraft, setOutputDirDraft] = useState(outputDir ?? "");
   useEffect(() => {
@@ -268,26 +310,26 @@ export function Step4Export() {
 
   /* ------------------------------ totals ------------------------------ */
   const totalDuration = useMemo(
-    () => approvedClips.reduce((total, clip) => total + (clip.end - clip.start), 0),
-    [approvedClips],
+    () => selectedClips.reduce((total, clip) => total + (clip.end - clip.start), 0),
+    [selectedClips],
   );
 
   const skippedSubtitleCount = useMemo(
-    () => approvedClips.filter((clip) => clip.skipSubtitles === true).length,
-    [approvedClips],
+    () => selectedClips.filter((clip) => clip.skipSubtitles === true).length,
+    [selectedClips],
   );
   const allSubtitlesSkipped =
-    approvedClips.length > 0 && skippedSubtitleCount === approvedClips.length;
-  const subtitledClipCount = approvedClips.length - skippedSubtitleCount;
+    selectedClips.length > 0 && skippedSubtitleCount === selectedClips.length;
+  const subtitledClipCount = selectedClips.length - skippedSubtitleCount;
 
   const clipsWithoutSubtitles = useMemo(
     () =>
-      approvedClips.filter(
+      selectedClips.filter(
         (clip) =>
           !clip.skipSubtitles &&
           (project?.subtitles[clip.id] ?? []).filter((cue) => cue.arabic || cue.thai).length === 0,
       ).length,
-    [approvedClips, project?.subtitles],
+    [selectedClips, project?.subtitles],
   );
 
   const [missingInserts, setMissingInserts] = useState<string[]>([]);
@@ -297,7 +339,7 @@ export function Step4Export() {
       return;
     }
     const paths = new Set<string>();
-    for (const clip of approvedClips) {
+    for (const clip of selectedClips) {
       for (const ins of project.inserts[clip.id] ?? []) {
         // A relative path belongs to the session folder and is probed there,
         // so a missing asset is reported for owned media too.
@@ -328,7 +370,7 @@ export function Step4Export() {
     return () => {
       cancelled = true;
     };
-  }, [approvedClips, project?.inserts, project?.id]);
+  }, [selectedClips, project?.inserts, project?.id]);
 
   /* ------------------------------ guards ------------------------------ */
   if (!project) {
@@ -393,7 +435,7 @@ export function Step4Export() {
         <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
           <span className="flex items-center gap-1">
             <FileVideo2 className="size-3.5" />
-            {approvedClips.length} clip{approvedClips.length === 1 ? "" : "s"}
+            {selectedClips.length} clip{selectedClips.length === 1 ? "" : "s"}
           </span>
           <span className="flex items-center gap-1">
             <Gauge className="size-3.5" />
@@ -411,9 +453,15 @@ export function Step4Export() {
         <section className="flex min-h-0 flex-col border-r border-border">
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2.5">
             <div className="flex items-center gap-2">
+              <Checkbox
+                checked={allSelected ? true : selectedClips.length > 0 ? "indeterminate" : false}
+                disabled={selectionLocked || approvedClips.length === 0}
+                onCheckedChange={(checked) => setAllSelected(checked === true)}
+                aria-label={L("Select all clips for rendering")}
+              />
               <h2 className="text-[13px] font-medium text-foreground">{L("Export queue")}</h2>
               <Badge variant="outline" className="text-[10px] tabular-nums">
-                {approvedClips.length}
+                {selectedClips.length}/{approvedClips.length}
               </Badge>
             </div>
             {jobEncoderLabel ? (
@@ -469,7 +517,11 @@ export function Step4Export() {
           <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
             <ul className="space-y-2">
               {approvedClips.map((clip: ProjectClip, index) => {
-                const state = job.clips.find((item) => item.index === index);
+                // The batch can be a subset of the queue, so live state is
+                // matched by clip id, not by position in the approved list.
+                const state = job.clips.find((item) => item.clipId === clip.id);
+                const selectedIndex = selectedClips.findIndex((item) => item.id === clip.id);
+                const isSelected = selectedIndex >= 0;
                 // The live job is gone after a restart, so the stored history
                 // from the session's gate is shown instead.
                 const stored = project.renders?.[clip.id] ?? null;
@@ -480,7 +532,9 @@ export function Step4Export() {
                 const detail = state?.detail ?? stored?.detail ?? null;
                 const name = outputPath
                   ? outputPath.split(/[\\/]/).pop() ?? outputPath
-                  : (plannedNames[index] ?? "");
+                  : isSelected
+                    ? (plannedNames[selectedIndex] ?? "")
+                    : L("Not selected");
                 const clipSkipped = clip.skipSubtitles === true;
                 const cues = clipSkipped
                   ? 0
@@ -491,9 +545,18 @@ export function Step4Export() {
                 return (
                   <li
                     key={clip.id}
-                    className="rounded-lg border border-border bg-card/40 px-3 py-2.5"
+                    className={`rounded-lg border border-border bg-card/40 px-3 py-2.5${
+                      isSelected ? "" : " opacity-55"
+                    }`}
                   >
                     <div className="flex items-start gap-2.5">
+                      <Checkbox
+                        checked={isSelected}
+                        disabled={selectionLocked}
+                        onCheckedChange={(checked) => setClipSelected(clip.id, checked === true)}
+                        aria-label={`Select ${clip.title} for rendering`}
+                        className="mt-1"
+                      />
                       <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full border border-border bg-secondary/60 text-[10px] tabular-nums text-muted-foreground">
                         {index + 1}
                       </span>
@@ -502,9 +565,11 @@ export function Step4Export() {
                           <p className="min-w-0 flex-1 truncate text-[13px] font-medium text-foreground">
                             {clip.title}
                           </p>
-                          <Badge variant={statusVariant(status)} className="shrink-0 text-[10px]">
-                            {statusLabel(status)}
-                          </Badge>
+                          {isSelected || state || stored ? (
+                            <Badge variant={statusVariant(status)} className="shrink-0 text-[10px]">
+                              {statusLabel(status)}
+                            </Badge>
+                          ) : null}
                         </div>
 
                         <p className="mt-1 truncate font-mono text-[10px] text-muted-foreground">
@@ -803,7 +868,7 @@ export function Step4Export() {
               <div className="flex items-start gap-2 rounded-md border border-status-warning/30 bg-status-warning/10 px-2.5 py-2 text-xs leading-relaxed text-status-warning">
                 <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
                 <span>
-                  {clipsWithoutSubtitles} approved clip
+                  {clipsWithoutSubtitles} selected clip
                   {clipsWithoutSubtitles === 1 ? " has" : "s have"} no subtitles. They will render
                   without burned-in text.
                 </span>
@@ -848,25 +913,31 @@ export function Step4Export() {
                 {L("Cancel render")}
               </Button>
             ) : (
-              <Button className="w-full gap-2" onClick={handleStartRender}>
+              <Button
+                className="w-full gap-2"
+                onClick={handleStartRender}
+                disabled={selectedClips.length === 0}
+              >
                 <Play className="size-4" />
-                Render {approvedClips.length} clip{approvedClips.length === 1 ? "" : "s"}
+                Render {selectedClips.length} clip{selectedClips.length === 1 ? "" : "s"}
               </Button>
             )}
             <p className="text-center text-[10px] text-muted-foreground">
               {running
                 ? L("Rendering your clips…")
-                : allSubtitlesSkipped
-                  ? `${L("No subtitles")}, ${
-                      useNvenc && encodingAvailable ? "GPU rendering" : "CPU rendering"
-                    }.`
-                  : `${
-                      skippedSubtitleCount > 0
-                        ? `Burned-in subtitles (${subtitledClipCount}/${approvedClips.length})`
-                        : "Burned-in subtitles"
-                    }, ${exportSrt ? ".SRT file, " : ""}${
-                      useNvenc && encodingAvailable ? "GPU rendering" : "CPU rendering"
-                    }.`}
+                : selectedClips.length === 0
+                  ? L("Select at least one clip in the queue to render.")
+                  : allSubtitlesSkipped
+                    ? `${L("No subtitles")}, ${
+                        useNvenc && encodingAvailable ? "GPU rendering" : "CPU rendering"
+                      }.`
+                    : `${
+                        skippedSubtitleCount > 0
+                          ? `Burned-in subtitles (${subtitledClipCount}/${selectedClips.length})`
+                          : "Burned-in subtitles"
+                      }, ${exportSrt ? ".SRT file, " : ""}${
+                        useNvenc && encodingAvailable ? "GPU rendering" : "CPU rendering"
+                      }.`}
             </p>
           </div>
         </section>

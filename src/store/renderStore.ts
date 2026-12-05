@@ -33,6 +33,11 @@ export type ClipStatus = "queued" | "rendering" | "done" | "error" | "cancelled"
 
 export interface ClipJob {
   index: number;
+  /**
+   * Project clip this job entry renders. The queue can be a subset of the
+   * approved clips, so views match rows by id, not by queue position.
+   */
+  clipId: string;
   title: string;
   status: ClipStatus;
   progress: number;
@@ -214,10 +219,25 @@ export const useRenderStore = create<RenderState>()((set) => ({
     const current = useProjectStore.getState().project;
     if (!current) return;
 
-    const approvedClips = current.clips.filter((clip) => clip.approved);
-    if (approvedClips.length === 0) {
+    const allApproved = current.clips.filter((clip) => clip.approved);
+    if (allApproved.length === 0) {
       toast.error("No approved clips", {
         description: "Approve at least one clip in Step 2 before exporting.",
+      });
+      return;
+    }
+
+    // The queue selection is per-session (additive export field): absent/null
+    // means every approved clip; an explicit list renders only those clips,
+    // renumbered by their position in the submitted batch. Stale ids (clips
+    // re-discovered or unapproved since) are pruned here.
+    const selection = current.export.selectedClipIds;
+    const approvedClips = selection
+      ? allApproved.filter((clip) => selection.includes(clip.id))
+      : allApproved;
+    if (approvedClips.length === 0) {
+      toast.error("No clips selected", {
+        description: "Select at least one clip in the export queue before rendering.",
       });
       return;
     }
@@ -341,6 +361,7 @@ export const useRenderStore = create<RenderState>()((set) => ({
         message: null,
         clips: approvedClips.map((clip, index) => ({
           index,
+          clipId: clip.id,
           title: clip.title,
           status: "queued",
           progress: 0,

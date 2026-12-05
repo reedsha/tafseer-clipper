@@ -348,6 +348,19 @@ export function normalizeTranscript(value: unknown): TranscriptData | null {
   };
 }
 
+/**
+ * Render-queue selection (additive): null/absent means "every approved clip",
+ * an explicit array — even empty — is the editor's own selection. Stale ids
+ * are harmless: consumers intersect them with the current approved clips.
+ */
+function normalizeSelectedClipIds(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const ids = value.filter(
+    (id): id is string => typeof id === "string" && id.length > 0,
+  );
+  return Array.from(new Set(ids));
+}
+
 function normalizeProject(raw: unknown): ProjectData {
   if (!isRecord(raw)) throw new Error("The project payload is not an object.");
   if (!isRecord(raw.project)) {
@@ -435,6 +448,7 @@ function normalizeProject(raw: unknown): ProjectData {
         DEFAULT_EXPORT_SETTINGS.filenameTemplate,
       ),
       outputDir: normalizeOutputDir(strOrNull(exportRaw.outputDir)),
+      selectedClipIds: normalizeSelectedClipIds(exportRaw.selectedClipIds),
     },
     createdAt: num(project.createdAt, Date.now()),
     updatedAt: num(project.updatedAt, Date.now()),
