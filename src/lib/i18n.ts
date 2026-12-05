@@ -852,6 +852,12 @@ const TH_BY_EN: Record<string, string> = {
     "ข้ามซับไตเติลสำหรับทุกคลิป — จะไม่มีการบันทึกไฟล์ .SRT",
   "Also saves a separate .SRT file next to each subtitled video.":
     "บันทึกไฟล์ .SRT แยกต่างหากข้างวิดีโอที่มีซับไตเติลแต่ละไฟล์ด้วย",
+
+  // Export queue selection (Step 4)
+  "Not selected": "ไม่ได้เลือก",
+  "Select all clips for rendering": "เลือกคลิปทั้งหมดสำหรับเรนเดอร์",
+  "Select at least one clip in the queue to render.":
+    "เลือกอย่างน้อยหนึ่งคลิปในคิวเพื่อเรนเดอร์",
 };
 
 let activeLocale: Locale = useSettingsStore.getState().uiLanguage;
