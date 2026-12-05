@@ -3067,9 +3067,13 @@ export function Step3Subtitles() {
         >
           {previewFocus ? null : (
             <section className="flex h-full min-h-0 min-w-0 flex-col">
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
-              <div className="flex items-center gap-2">
-                <h2 className="text-[13px] font-medium text-foreground">{L("Subtitle lines")}</h2>
+            {/* The Skip subtitles switch is pinned to the right end in both
+                states: the filter buttons live in a flexible middle slot that
+                shrinks/wraps on its own, so toggling subtitles never moves the
+                switch. */}
+            <div className="flex shrink-0 items-start gap-2 border-b border-border px-3 py-2">
+              <div className="flex min-w-0 items-center gap-2 pt-0.5">
+                <h2 className="shrink-0 text-[13px] font-medium text-foreground">{L("Subtitle lines")}</h2>
                 {subtitlesSkipped ? (
                   <Badge variant="outline" className="text-[10px] text-muted-foreground">
                     {L("Skipped")}
@@ -3079,13 +3083,13 @@ export function Step3Subtitles() {
                     <Badge variant="outline" className="text-[10px] tabular-nums">
                       {cues.length}
                     </Badge>
-                    <span className="text-xs text-muted-foreground">
+                    <span className="truncate text-xs text-muted-foreground">
                       {maxCharsPerLine} chars per line
                     </span>
                   </>
                 )}
               </div>
-              <div className="flex flex-wrap items-center gap-1">
+              <div className="flex min-w-0 grow flex-wrap items-center justify-end gap-1">
                 {!subtitlesSkipped ? (
                   <>
                     <Button
@@ -3111,21 +3115,21 @@ export function Step3Subtitles() {
                     <Separator orientation="vertical" className="mx-0.5 h-4" />
                   </>
                 ) : null}
-                <div className="flex items-center gap-1.5 pl-0.5">
-                  <Label
-                    htmlFor="skip-subtitles-switch"
-                    className="cursor-pointer text-xs font-normal text-muted-foreground"
-                  >
-                    {L("Skip subtitles")}
-                  </Label>
-                  <Switch
-                    id="skip-subtitles-switch"
-                    size="sm"
-                    checked={subtitlesSkipped}
-                    onCheckedChange={handleToggleSkipSubtitles}
-                    aria-label={L("Skip subtitles")}
-                  />
-                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5 pl-0.5 pt-1">
+                <Label
+                  htmlFor="skip-subtitles-switch"
+                  className="cursor-pointer text-xs font-normal text-muted-foreground"
+                >
+                  {L("Skip subtitles")}
+                </Label>
+                <Switch
+                  id="skip-subtitles-switch"
+                  size="sm"
+                  checked={subtitlesSkipped}
+                  onCheckedChange={handleToggleSkipSubtitles}
+                  aria-label={L("Skip subtitles")}
+                />
               </div>
             </div>
 
