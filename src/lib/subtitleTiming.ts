@@ -77,7 +77,9 @@ export function spokenWeight(text: string, kind: "thai" | "arabic"): number {
 
 function normalizeForAlign(text: string, kind: "thai" | "arabic"): string {
   const cleaned = text.replace(PUNCTUATION_OR_SPACE, "").toLowerCase();
-  return kind === "arabic" ? cleaned.replace(ARABIC_COMBINING, "") : cleaned;
+  return kind === "arabic"
+    ? cleaned.replace(ARABIC_COMBINING, "")
+    : cleaned.replace(THAI_COMBINING, "");
 }
 
 /**
@@ -141,11 +143,14 @@ function collectAlignedUnits(
   field: "thai" | "arabic",
 ): { kind: "words" | "segments"; units: TimedUnit[] } | null {
   if (!segments || segments.length === 0) return null;
+  const OVERLAP_EPS = 0.005;
   const absStart = clipStart + cueStart;
   const absEnd = clipStart + cueEnd;
   const relevant = segments
     .filter((segment) => {
-      if (segment.end < absStart - 0.15 || segment.start > absEnd + 0.15) return false;
+      if (segment.end <= absStart + OVERLAP_EPS || segment.start >= absEnd - OVERLAP_EPS) {
+        return false;
+      }
       if (!segment.text.trim()) return false;
       const hasArabic = ARABIC_CHAR.test(segment.text) || segment.language === "ar";
       if (field === "arabic") return hasArabic;
@@ -161,11 +166,11 @@ function collectAlignedUnits(
     const wordUnits: TimedUnit[] = [];
     for (const segment of relevant) {
       for (const word of segment.words ?? []) {
-        if (word.end < absStart - 0.15 || word.start > absEnd + 0.15) continue;
+        if (word.end <= absStart + OVERLAP_EPS || word.start >= absEnd - OVERLAP_EPS) continue;
         const norm = normalizeForAlign(word.text, field);
         if (!norm) continue;
-        const start = clamp(word.start - clipStart, cueStart, cueEnd);
-        const end = clamp(word.end - clipStart, start, cueEnd);
+        const start = word.start - clipStart;
+        const end = Math.max(start, word.end - clipStart);
         wordUnits.push({ norm, start, end });
       }
     }
@@ -176,8 +181,8 @@ function collectAlignedUnits(
   for (const segment of relevant) {
     const norm = normalizeForAlign(segment.text, field);
     if (!norm) continue;
-    const start = clamp(segment.start - clipStart, cueStart, cueEnd);
-    const end = clamp(segment.end - clipStart, start, cueEnd);
+    const start = segment.start - clipStart;
+    const end = Math.max(start, segment.end - clipStart);
     segUnits.push({ norm, start, end });
   }
   return segUnits.length > 0 ? { kind: "segments", units: segUnits } : null;
@@ -347,55 +352,63 @@ export function resolveSplitTiming(params: SplitTimingParams): SplitTimingResult
 
         if (cutCharIndex === charCursor && i > 0) {
           const prev = aligned.units[i - 1];
-          const gap = unit.start - prev.end;
-          const bounds =
-            gap >= NEIGHBOUR_GAP
-              ? computeSplitBounds(cueStart, cueEnd, (prev.end + unit.start) * 0.5, {
-                  firstEnd: prev.end,
-                  secondStart: unit.start,
-                })
-              : computeSplitBounds(cueStart, cueEnd, (prev.end + unit.start) * 0.5);
-          if (bounds) return { ...bounds, method: aligned.kind };
+          const mid = (prev.end + unit.start) * 0.5;
+          if (mid > cueStart + 0.01 && mid < cueEnd - 0.01) {
+            const gap = unit.start - prev.end;
+            const bounds =
+              gap >= NEIGHBOUR_GAP
+                ? computeSplitBounds(cueStart, cueEnd, mid, {
+                    firstEnd: prev.end,
+                    secondStart: unit.start,
+                  })
+                : computeSplitBounds(cueStart, cueEnd, mid);
+            if (bounds) return { ...bounds, method: aligned.kind };
+          }
           break;
         }
 
         if (cutCharIndex === unitEndChar && i + 1 < aligned.units.length) {
           const next = aligned.units[i + 1];
-          const gap = next.start - unit.end;
-          const bounds =
-            gap >= NEIGHBOUR_GAP
-              ? computeSplitBounds(cueStart, cueEnd, (unit.end + next.start) * 0.5, {
-                  firstEnd: unit.end,
-                  secondStart: next.start,
-                })
-              : computeSplitBounds(cueStart, cueEnd, (unit.end + next.start) * 0.5);
-          if (bounds) return { ...bounds, method: aligned.kind };
+          const mid = (unit.end + next.start) * 0.5;
+          if (mid > cueStart + 0.01 && mid < cueEnd - 0.01) {
+            const gap = next.start - unit.end;
+            const bounds =
+              gap >= NEIGHBOUR_GAP
+                ? computeSplitBounds(cueStart, cueEnd, mid, {
+                    firstEnd: unit.end,
+                    secondStart: next.start,
+                  })
+                : computeSplitBounds(cueStart, cueEnd, mid);
+            if (bounds) return { ...bounds, method: aligned.kind };
+          }
           break;
         }
 
         if (cutCharIndex > charCursor && cutCharIndex < unitEndChar) {
           const localRatio = (cutCharIndex - charCursor) / Math.max(1, unit.norm.length);
           let target = unit.start + (unit.end - unit.start) * localRatio;
-          let method: SplitMethod = aligned.kind;
-          if (aligned.kind === "segments") {
-            const snapped = snapToSilenceValley({
-              cueStart,
-              cueEnd,
-              clipStart,
-              targetTime: target,
-              peaks,
-              lectureDuration,
-              searchRadius: 0.5,
-              windowMin: unit.start,
-              windowMax: unit.end,
-            });
-            if (snapped !== null) {
-              target = snapped;
-              method = "peaks";
+          if (target > cueStart + 0.01 && target < cueEnd - 0.01) {
+            let method: SplitMethod = aligned.kind;
+            if (aligned.kind === "segments") {
+              const snapped = snapToSilenceValley({
+                cueStart,
+                cueEnd,
+                clipStart,
+                targetTime: target,
+                peaks,
+                lectureDuration,
+                searchRadius: 0.5,
+                windowMin: Math.max(cueStart, unit.start),
+                windowMax: Math.min(cueEnd, unit.end),
+              });
+              if (snapped !== null) {
+                target = snapped;
+                method = "peaks";
+              }
             }
+            const bounds = computeSplitBounds(cueStart, cueEnd, target);
+            if (bounds) return { ...bounds, method };
           }
-          const bounds = computeSplitBounds(cueStart, cueEnd, target);
-          if (bounds) return { ...bounds, method };
           break;
         }
 
@@ -446,24 +459,36 @@ export function resolveTextSplitOffsetForTime(params: {
 
   const aligned = collectAlignedUnits(segments, clipStart, cueStart, cueEnd, field);
   if (aligned) {
-    const totalChars = aligned.units.reduce((sum, u) => sum + u.norm.length, 0);
+    const visible = aligned.units
+      .filter((unit) => unit.end > cueStart && unit.start < cueEnd)
+      .map((unit) => {
+        const span = unit.end - unit.start;
+        const loFrac = span > 0.001 ? clamp((cueStart - unit.start) / span, 0, 1) : 0;
+        const hiFrac = span > 0.001 ? clamp((cueEnd - unit.start) / span, 0, 1) : 1;
+        return {
+          visibleStart: Math.max(cueStart, unit.start),
+          visibleEnd: Math.min(cueEnd, unit.end),
+          visibleChars: unit.norm.length * Math.max(0, hiFrac - loFrac),
+        };
+      });
+    const totalChars = visible.reduce((sum, u) => sum + u.visibleChars, 0);
     if (totalChars > 0) {
       let charCursor = 0;
       let targetChar: number | null = null;
-      for (let i = 0; i < aligned.units.length; i += 1) {
-        const unit = aligned.units[i];
-        if (playhead <= unit.start) {
+      for (let i = 0; i < visible.length; i += 1) {
+        const unit = visible[i];
+        if (playhead <= unit.visibleStart) {
           targetChar = charCursor;
           break;
         }
-        if (playhead <= unit.end) {
-          const span = unit.end - unit.start;
-          const localRatio = span > 0.01 ? (playhead - unit.start) / span : 0.5;
-          targetChar = charCursor + unit.norm.length * localRatio;
+        if (playhead <= unit.visibleEnd) {
+          const localSpan = unit.visibleEnd - unit.visibleStart;
+          const localRatio = localSpan > 0.001 ? (playhead - unit.visibleStart) / localSpan : 0.5;
+          targetChar = charCursor + unit.visibleChars * localRatio;
           break;
         }
-        charCursor += unit.norm.length;
-        if (i + 1 < aligned.units.length && playhead < aligned.units[i + 1].start) {
+        charCursor += unit.visibleChars;
+        if (i + 1 < visible.length && playhead < visible[i + 1].visibleStart) {
           targetChar = charCursor;
           break;
         }

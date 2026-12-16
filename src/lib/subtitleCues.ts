@@ -402,16 +402,31 @@ function buildLetters(
       segWords.map((word) => word.text.trim()).join("").replace(/\s+/g, "") ===
         source.replace(/\s+/g, "")
     ) {
-      for (const word of segWords) {
+      const segEndRel = clamp(segment.end - options.clipStart, 0, clipDuration);
+      for (let wi = 0; wi < segWords.length; wi += 1) {
+        const word = segWords[wi];
         const wText = word.text.trim();
         let wStart = clamp(word.start - options.clipStart, 0, clipDuration);
         let wEnd = clamp(word.end - options.clipStart, 0, clipDuration);
-        if (!(wEnd > wStart)) {
-          wStart = Math.max(wStart, cursor);
-          wEnd = wStart + estimateSeconds(wText);
-        }
         wStart = Math.max(wStart, cursor);
-        if (wEnd <= wStart) wEnd = wStart + MIN_FRAGMENT_SECONDS;
+        if (!(wEnd > wStart)) {
+          let nextRealStart: number | null = null;
+          let k = wi + 1;
+          for (; k < segWords.length; k += 1) {
+            const candidateStart = clamp(segWords[k].start - options.clipStart, 0, clipDuration);
+            if (candidateStart > wStart + 0.001) {
+              nextRealStart = candidateStart;
+              break;
+            }
+          }
+          const ceiling = Math.min(segEndRel, nextRealStart ?? segEndRel);
+          const runCount = Math.max(1, k - wi);
+          const budget = Math.max(0.01, (ceiling - wStart) / runCount);
+          wEnd = wStart + Math.min(estimateSeconds(wText), budget);
+        }
+        if (wEnd <= wStart) {
+          wEnd = Math.min(clipDuration, Math.max(wStart + 0.01, segEndRel));
+        }
         wEnd = clamp(wEnd, 0, clipDuration);
         if (wEnd <= wStart) continue;
         pushSpanLetters(

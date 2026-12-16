@@ -336,7 +336,7 @@ def build_filtergraph(
         if framing == "blur-fill":
             tail = f",{ass}" if ass is not None else ",setsar=1"
             return (
-                f"[0:v]split=2[main][bg];"
+                f"[0:v]setpts=PTS-STARTPTS,split=2[main][bg];"
                 f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
                 f"crop={width}:{height},boxblur=20:5,setsar=1[blurred];"
                 f"[main]scale={width}:{height}:force_original_aspect_ratio=decrease:"
@@ -347,7 +347,7 @@ def build_filtergraph(
         if framing == "center-crop":
             tail = f",{ass}" if ass is not None else ""
             return (
-                f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"[0:v]setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=increase,"
                 f"crop={width}:{height},setsar=1{tail}[outv]"
             )
 
@@ -356,7 +356,7 @@ def build_filtergraph(
     parts: list[str] = []
     if framing == "blur-fill":
         parts.append(
-            f"[0:v]split=2[main][bg];"
+            f"[0:v]setpts=PTS-STARTPTS,split=2[main][bg];"
             f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
             f"crop={width}:{height},boxblur=20:5,setsar=1[blurred];"
             f"[main]scale={width}:{height}:force_original_aspect_ratio=decrease:"
@@ -365,7 +365,7 @@ def build_filtergraph(
         )
     elif framing == "center-crop":
         parts.append(
-            f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"[0:v]setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=increase,"
             f"crop={width}:{height},setsar=1[base0]"
         )
     else:

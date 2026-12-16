@@ -335,6 +335,8 @@ def extract_audio(
         "-i",
         str(source),
         "-vn",
+        "-af",
+        "aresample=async=1:first_pts=0",
         "-ac",
         "1",
         "-ar",

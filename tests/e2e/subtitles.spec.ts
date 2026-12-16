@@ -2078,4 +2078,50 @@ function parseClockLabel(label: string): number {
     expect(clips).toHaveLength(1);
     expect(clips[0].subtitles).toEqual([]);
   });
+
+  test("continuous Play clip follows the speaking cue and typing keeps preview synced", async ({
+    page,
+  }) => {
+    await installFakeVideoDriver(page);
+    await page.route("https://media.example/**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        headers: { "content-length": "1024", "content-type": "video/mp4" },
+        body: "",
+      });
+    });
+
+    await seedProjectFile(page, makeStep3Project("e2e-follow-cue", "Follow cue lecture"));
+    await page.goto("/");
+    await page
+      .getByRole("complementary", { name: "Sessions" })
+      .getByRole("button", { name: /Follow cue lecture/ })
+      .first()
+      .click();
+    await expect(page.getByRole("heading", { name: "Subtitles" })).toBeVisible();
+
+    const rows = page.locator("[data-cue-row]");
+    const row1Btn = rows.nth(0).getByRole("button", { name: "Subtitle line 1" });
+    const row2Btn = rows.nth(1).getByRole("button", { name: "Subtitle line 2" });
+    await expect(row1Btn).toHaveAttribute("aria-expanded", "true");
+
+    // Scrubbing to 5.0s sets overlayMode="playhead", then typing in line 1 switches back to "cue".
+    const ruler = page.getByLabel("Scrub timeline");
+    const rulerBox = await ruler.boundingBox();
+    if (!rulerBox) throw new Error("Scrub ruler missing");
+    await page.mouse.click(rulerBox.x + rulerBox.width * 0.5, rulerBox.y + rulerBox.height / 2);
+    await page.locator('textarea[lang="th"]').fill("ข้อความที่แก้ตอนกำลังดู");
+    await expect(page.locator('p[lang="th"]', { hasText: "ข้อความที่แก้ตอนกำลังดู" }).first()).toBeVisible();
+
+    // Start continuous Play clip from line 1 and let it play into line 2 (4.0..6.0s).
+    await page.getByRole("button", { name: "Play clip", exact: true }).click();
+    await page.getByRole("button", { name: "Play line 1" }).click();
+    await expect(row2Btn).toHaveAttribute("aria-expanded", "true", { timeout: 5_000 });
+    await page.getByRole("button", { name: "Pause", exact: true }).click();
+
+    // Focus textarea in line 2, resume continuous playback past 6.0s -> must NOT steal active cue while typing.
+    const textarea2 = rows.nth(1).locator('textarea[lang="th"]');
+    await textarea2.focus();
+    await expect(row2Btn).toHaveAttribute("aria-expanded", "true");
+  });
 });

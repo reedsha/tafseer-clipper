@@ -1751,7 +1751,8 @@ def run_unit_checks(source: Path, fonts_dir: Path) -> None:
     )
     check(
         "renderer.build_filtergraph: split/blur/overlay/ass+fontsdir",
-        "split=2[main][bg]" in graph
+        "setpts=PTS-STARTPTS" in graph
+        and "split=2[main][bg]" in graph
         and "boxblur=20:5" in graph
         and "overlay=(W-w)/2:(H-h)/2" in graph
         and "ass=filename=" in graph
@@ -1800,7 +1801,8 @@ def run_unit_checks(source: Path, fonts_dir: Path) -> None:
     )
     check(
         "renderer.build_filtergraph + build_ffmpeg_args: overlays inserts before ass burn-in",
-        "[base0]" in ins_graph
+        "setpts=PTS-STARTPTS" in ins_graph
+        and "[base0]" in ins_graph
         and "[base1]" in ins_graph
         and "enable='between(t,0.500,2.500)'" in ins_graph
         and "enable='between(t,3.000,5.000)'" in ins_graph
@@ -1828,7 +1830,9 @@ def run_unit_checks(source: Path, fonts_dir: Path) -> None:
     )
     check(
         "renderer.build_filtergraph: ass_path=None omits ass burn-in cleanly",
-        "ass=" not in no_sub_blur
+        "setpts=PTS-STARTPTS" in no_sub_blur
+        and "setpts=PTS-STARTPTS" in no_sub_crop
+        and "ass=" not in no_sub_blur
         and "setsar=1[outv]" in no_sub_blur
         and "ass=" not in no_sub_crop
         and "crop=1080:1920,setsar=1[outv]" in no_sub_crop
@@ -1912,6 +1916,51 @@ def run_unit_checks(source: Path, fonts_dir: Path) -> None:
         and audio_stream.get("sample_rate") == "16000"
         and audio_stream.get("channels") == 1,
         f"{audio_stream.get('sample_rate')}Hz ch={audio_stream.get('channels')}",
+    )
+
+    delayed_mp4 = work / "delayed_audio.mp4"
+    delayed_wav = work / "delayed_audio.wav"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=4:size=320x240:rate=25",
+            "-itsoffset",
+            "0.8",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3:sample_rate=48000",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            str(delayed_mp4),
+        ],
+        check=True,
+    )
+    transcriber.extract_audio(delayed_mp4, delayed_wav)
+    with wave.open(str(delayed_wav), "rb") as dw:
+        from array import array as _arr
+
+        dsamples = _arr("h")
+        dsamples.frombytes(dw.readframes(dw.getnframes()))
+        first_sound = next(
+            (i / 16000.0 for i, s in enumerate(dsamples) if abs(s) > 100), None
+        )
+    check(
+        "transcriber.extract_audio: preserves delayed audio offset via aresample",
+        first_sound is not None and 0.65 <= first_sound <= 0.95,
+        f"first_sound={first_sound}",
     )
     # The envelope scales with lecture length so a 30 s clip on a 3 h lecture
     # still fills a desktop-width bar with hundreds of points.

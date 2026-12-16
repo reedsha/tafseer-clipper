@@ -1204,6 +1204,21 @@ export function Step3Subtitles() {
     element?.scrollIntoView({ block: "nearest" });
   }, [activeCueKey]);
 
+  /* Follow the speaking cue in the editor list during continuous playback,
+     unless the editor is actively typing in an input/textarea. */
+  useEffect(() => {
+    if (!continuousPlay || !playing || !playingCueId) return;
+    const activeEl = document.activeElement as HTMLElement | null;
+    if (
+      activeEl &&
+      (activeEl.isContentEditable ||
+        ["INPUT", "TEXTAREA", "SELECT"].includes(activeEl.tagName))
+    ) {
+      return;
+    }
+    setActiveCueId((prev) => (prev === playingCueId ? prev : playingCueId));
+  }, [continuousPlay, playing, playingCueId]);
+
   const styles = useMemo(
     () =>
       resolveAssStyles(
@@ -1402,6 +1417,7 @@ export function Step3Subtitles() {
       if (!selectedClipId) return;
       manualEditClipsRef.current.add(selectedClipId);
       setRebuildHint(false);
+      setOverlayMode("cue");
       // Store the raw value; Thai wraps on commit (blur/split), not on every
       // keystroke, so typing past the wrap width never jumps the caret.
       const projectNow = useProjectStore.getState().project;
@@ -1522,6 +1538,7 @@ export function Step3Subtitles() {
       if (!targetCue || (targetCue.start === start && targetCue.end === end)) return;
       manualEditClipsRef.current.add(selectedClipId);
       setRebuildHint(false);
+      setOverlayMode("cue");
       pushHistory(selectedClipId, latest);
       setSubtitles(
         selectedClipId,
