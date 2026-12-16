@@ -84,7 +84,7 @@ export function createSessionWriteQueue(options: SessionWriteQueueOptions): Sess
   }
 
   function pending(): number {
-    return latest.size + (inFlight ? 1 : 0);
+    return latest.size + (inFlight && !latest.has(inFlight) ? 1 : 0);
   }
 
   function notify(): void {

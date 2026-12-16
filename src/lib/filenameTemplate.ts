@@ -47,7 +47,9 @@ export function sanitizeWindowsFileName(name: string, fallback = "file"): string
   cleaned = cleaned.replace(/\s+/g, " ");
   cleaned = stripTrailingDotsAndSpaces(cleaned);
   cleaned = avoidReservedDeviceName(cleaned);
-  return cleaned.slice(0, 150) || fallback;
+  cleaned = cleaned.slice(0, 150);
+  cleaned = stripTrailingDotsAndSpaces(cleaned);
+  return cleaned || fallback;
 }
 
 /**

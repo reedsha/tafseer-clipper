@@ -587,6 +587,33 @@ test.describe("serialized write queue", () => {
     expect(await queue.flush(2_000)).toBe(true);
     expect(written).toEqual(["a"]);
   });
+
+  test("pending() does not double-count an in-flight session", async () => {
+    const written: string[] = [];
+    let releaseWrite!: () => void;
+    const writeBlocked = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    });
+    const pendingCounts: number[] = [];
+    const queue = createSessionWriteQueue({
+      write: async (project) => {
+        written.push(project.id);
+        await writeBlocked;
+        return "written";
+      },
+      onPendingChange: (count) => pendingCounts.push(count),
+    });
+    const project = makeProject("s1");
+    queue.enqueue(project);
+    // The write is now in-flight and still present in `latest`.
+    expect(queue.pending()).toBe(1);
+    for (const c of pendingCounts) {
+      expect(c).toBeLessThanOrEqual(1);
+    }
+    releaseWrite();
+    expect(await queue.flush(2_000)).toBe(true);
+    expect(queue.pending()).toBe(0);
+  });
 });
 
 test.describe("session folders on disk", () => {

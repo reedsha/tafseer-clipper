@@ -2694,7 +2694,9 @@ def _sanitize_filename(name: str, fallback: str = "file") -> str:
     cleaned = _TRAILING_DOTS_OR_SPACES_RE.sub("", cleaned)
     if _RESERVED_DEVICE_NAME_RE.match(cleaned.split(".")[0]):
         cleaned = f"_{cleaned}"
-    return cleaned[:150] or fallback
+    cleaned = cleaned[:150]
+    cleaned = _TRAILING_DOTS_OR_SPACES_RE.sub("", cleaned)
+    return cleaned or fallback
 
 
 def _font_family(path: Path) -> tuple[str, str]:

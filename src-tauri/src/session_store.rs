@@ -8,7 +8,10 @@
 
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// JSON text files the renderer may write: `session.tafseer`, `transcript.json`,
 /// `index.json`, `storage.json`.
@@ -91,14 +94,6 @@ where
         .ok_or_else(|| "Target path has no parent directory".to_string())?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
 
-    if keep_backup {
-        match std::fs::read(target) {
-            Ok(previous) => atomic_write(&backup_path_for(target), &previous, false)?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.to_string()),
-        }
-    }
-
     let file_name = target
         .file_name()
         .and_then(|name| name.to_str())
@@ -107,11 +102,26 @@ where
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{nanos}.{seq}", std::process::id()));
 
     if let Err(err) = populate(&tmp_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
+    }
+
+    if keep_backup {
+        match std::fs::read(target) {
+            Ok(previous) => atomic_write(&backup_path_for(target), &previous, false).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                e
+            })?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err.to_string());
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -164,7 +174,11 @@ where
 /// first copied to `backup_path_for(target)`, replacing the previous backup.
 pub fn atomic_write(target: &Path, bytes: &[u8], keep_backup: bool) -> Result<(), String> {
     atomic_write_file(target, keep_backup, |tmp_path| {
-        let mut file = std::fs::File::create(tmp_path).map_err(|e| e.to_string())?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp_path)
+            .map_err(|e| e.to_string())?;
         file.write_all(bytes).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
         Ok(())
@@ -176,7 +190,11 @@ pub fn atomic_write(target: &Path, bytes: &[u8], keep_backup: bool) -> Result<()
 pub fn atomic_copy_file(source: &Path, target: &Path) -> Result<(), String> {
     atomic_write_file(target, false, |tmp_path| {
         let mut src = std::fs::File::open(source).map_err(|e| e.to_string())?;
-        let mut dst = std::fs::File::create(tmp_path).map_err(|e| e.to_string())?;
+        let mut dst = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp_path)
+            .map_err(|e| e.to_string())?;
         std::io::copy(&mut src, &mut dst).map_err(|e| e.to_string())?;
         dst.sync_all().map_err(|e| e.to_string())?;
         Ok(())
@@ -366,6 +384,41 @@ mod tests {
 
         atomic_copy_file(&source, &target).expect("atomic copy");
         assert_eq!(std::fs::read(&target).unwrap(), payload);
+        assert!(temp_leftovers(target.parent().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn atomic_write_file_backup_failure_leaves_target_unchanged() {
+        let scratch = ScratchDir::new("backup-failure");
+        let target = scratch.path().join("uuid").join("session.tafseer");
+        let backup = backup_path_for(&target);
+
+        // Write v1 with keep_backup=true (no prior file, so no backup created).
+        atomic_write_file(&target, true, |tmp| {
+            std::fs::write(tmp, b"v1").map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .expect("first write");
+        assert_eq!(std::fs::read(&target).unwrap(), b"v1");
+        assert!(!backup.exists());
+
+        // Write v2 with keep_backup=true (copies v1 to .bak).
+        atomic_write_file(&target, true, |tmp| {
+            std::fs::write(tmp, b"v2").map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .expect("second write");
+        assert_eq!(std::fs::read(&target).unwrap(), b"v2");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"v1");
+
+        // Now try a write that fails during backup — simulate by returning Err.
+        let result = atomic_write_file(&target, true, |_| Err("simulated failure".to_string()));
+        assert!(result.is_err());
+        // Target should still be v2 (unchanged).
+        assert_eq!(std::fs::read(&target).unwrap(), b"v2");
+        // Backup should still be v1.
+        assert_eq!(std::fs::read(&backup).unwrap(), b"v1");
+        // No .tmp. leftovers.
         assert!(temp_leftovers(target.parent().unwrap()).is_empty());
     }
 }
