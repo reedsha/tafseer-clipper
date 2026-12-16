@@ -1922,7 +1922,7 @@ def run_unit_checks(source: Path, fonts_dir: Path) -> None:
     delayed_wav = work / "delayed_audio.wav"
     subprocess.run(
         [
-            ffmpeg,
+            str(ffmpeg_bin()),
             "-y",
             "-loglevel",
             "error",
