@@ -1,5 +1,6 @@
 import { L } from "@/lib/i18n";
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -67,6 +68,7 @@ import { toMediaSrc } from "@/lib/media";
 import { relinkLecture } from "@/lib/sourceLink";
 import { clamp, formatClock } from "@/lib/format";
 import { proposalToClip } from "@/lib/importClips";
+import { resolveSessionConfig } from "@/lib/projectConfig";
 import { isSubtitleOnlyProject, type ProjectClip, type ProjectData } from "@/lib/projectTypes";
 import { buildProviderFor, describeProviderGap } from "@/lib/providers";
 import { coerceToRange, NUMERIC_LIMITS } from "@/lib/settingsLimits";
@@ -111,7 +113,7 @@ function exemplar(clip: ProjectClip, project: ProjectData): ClipExemplar {
   return {
     start: clip.start,
     end: clip.end,
-    title: clip.title,
+    title: clip.title.slice(0, 160),
     text: excerptFor(project, clip),
   };
 }
@@ -148,7 +150,9 @@ function collidingTitles(clip: ProjectClip, clips: ProjectClip[]): string[] {
 /* Local components                                                            */
 /* -------------------------------------------------------------------------- */
 
-function ClipCard({
+const EMPTY_COLLISIONS: string[] = [];
+
+const ClipCard = memo(function ClipCard({
   clip,
   index,
   selected,
@@ -162,9 +166,9 @@ function ClipCard({
   selected: boolean;
   /** Titles of the other clips this one collides with; empty when it is clear. */
   collisions: string[];
-  onSelect: () => void;
-  onApprove: () => void;
-  onRemove: () => void;
+  onSelect: (clipId: string) => void;
+  onApprove: (clip: ProjectClip) => void;
+  onRemove: (clip: ProjectClip) => void;
 }) {
   return (
     <li
@@ -175,7 +179,7 @@ function ClipCard({
     >
       <Button
         variant="ghost"
-        onClick={onSelect}
+        onClick={() => onSelect(clip.id)}
         aria-current={selected ? "true" : undefined}
         aria-label={`${clip.title}, ${formatClock(clip.start)} to ${formatClock(clip.end)}, ${
           clip.approved ? "approved" : "not approved"
@@ -223,7 +227,7 @@ function ClipCard({
           size="xs"
           className="gap-1"
           aria-pressed={clip.approved}
-          onClick={onApprove}
+          onClick={() => onApprove(clip)}
         >
           <Check className="size-3" />
           {clip.approved ? "Approved" : "Approve"}
@@ -232,14 +236,14 @@ function ClipCard({
           variant="ghost"
           size="icon-xs"
           aria-label={`Remove ${clip.title}`}
-          onClick={onRemove}
+          onClick={() => onRemove(clip)}
         >
           <Trash2 className="size-3.5" />
         </Button>
       </div>
     </li>
   );
-}
+});
 
 function StepEmptyState({
   icon: Icon,
@@ -320,7 +324,15 @@ export function Step2Discovery() {
     setPlayhead(seconds);
   }, []);
 
-  const clips = project?.clips ?? [];
+  const clips = useMemo(() => project?.clips ?? [], [project?.clips]);
+  const collisionMap = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const clip of clips) {
+      const titles = collidingTitles(clip, clips);
+      if (titles.length > 0) map.set(clip.id, titles);
+    }
+    return map;
+  }, [clips]);
   const approvedClips = useMemo(() => clips.filter((clip) => clip.approved), [clips]);
   const approvedCount = approvedClips.length;
   const unapprovedCount = clips.length - approvedCount;
@@ -436,6 +448,7 @@ export function Step2Discovery() {
       return;
     }
     const settings = useSettingsStore.getState();
+    const sessionCfg = resolveSessionConfig(current, settings);
     // The provider belongs to the action it unblocks: transcription no longer
     // checks this, so clicking Start is where a missing connection is reported.
     // Clip finding is a writing-model job, so a missing model blocks the run.
@@ -472,7 +485,7 @@ export function Step2Discovery() {
               session_guide: current.sessionGuide.trim() || undefined,
               refinement_note: note.trim(),
               excluded_ranges: replaceAll ? [] : approvedRanges,
-              language: sessionConfig.language || "th",
+              language: sessionCfg.language || "th",
               provider: buildProviderFor(settings),
               // A re-roll keeps approved clips out of the next search and feeds
               // the kept/passed clips back as feedback.
@@ -493,15 +506,19 @@ export function Step2Discovery() {
           useAiActivityStore
             .getState()
             .finish(activityId, "done", result.model || undefined);
-          const latestSettings = useSettingsStore.getState();
+          const latestProject = useProjectStore.getState().project;
+          const latestCfg = resolveSessionConfig(
+            latestProject?.id === projectId ? latestProject : current,
+            useSettingsStore.getState(),
+          );
           const proposals = result.clips
             .map((proposal, index) =>
               proposalToClip(
                 proposal,
                 index,
                 duration,
-                latestSettings.editor.cutBufferSeconds,
-                latestSettings.editor.autoPad,
+                latestCfg.cutBufferSeconds,
+                latestCfg.autoPad,
               ),
             )
             .filter((clip): clip is ProjectClip => clip !== null);
@@ -595,7 +612,7 @@ export function Step2Discovery() {
     const clip =
       current.clips.find((item) => item.id === current.selectedClipId) ?? current.clips[0];
     if (!clip) return;
-    const settings = useSettingsStore.getState();
+    const cfg = resolveSessionConfig(current, useSettingsStore.getState());
     // A fast drag or a repeated key press can ask for a start past the end (or
     // the reverse). Clamp to a small positive speech window *before* the cut is
     // derived, so an inverted pair can never reach the store as a negative
@@ -610,8 +627,8 @@ export function Step2Discovery() {
         : clip.speechEnd;
     const cut = applyCutBuffer(nextSpeechStart, nextSpeechEnd, {
       duration: current.duration,
-      buffer: settings.editor.cutBufferSeconds,
-      autoPad: settings.editor.autoPad,
+      buffer: cfg.cutBufferSeconds,
+      autoPad: cfg.autoPad,
     });
     // The render floor applies to the final cut, not the speech bounds: with
     // auto-pad on, a valid 0.5 s cut can have degenerate speech bounds.
@@ -682,9 +699,12 @@ export function Step2Discovery() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (useUiStore.getState().settingsOpen || useUiStore.getState().configStep !== null) {
+        return;
+      }
       if (
         document.querySelector(
-          '[data-slot="dialog-content"][data-state="open"], [data-vaul-drawer][data-state="open"]',
+          '[data-slot="alert-dialog-content"][data-state="open"], [data-slot="dialog-content"][data-state="open"], [data-vaul-drawer][data-state="open"], [data-slot="popover-content"][data-state="open"], [data-slot="select-content"][data-state="open"]',
         )
       ) {
         return;
@@ -697,6 +717,24 @@ export function Step2Discovery() {
         return;
       }
       if (event.metaKey || event.ctrlKey) return;
+      if (
+        (event.key === "ArrowLeft" || event.key === "ArrowRight") &&
+        !event.shiftKey &&
+        !event.altKey &&
+        target?.closest('[role="slider"]')
+      ) {
+        return;
+      }
+      if (
+        event.key === " " &&
+        !event.shiftKey &&
+        !event.altKey &&
+        target?.closest(
+          'button, a, summary, [role="button"], [role="switch"], [role="checkbox"], [role="tab"]',
+        )
+      ) {
+        return;
+      }
 
       const shift = event.shiftKey;
       const alt = event.altKey;
@@ -749,14 +787,85 @@ export function Step2Discovery() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [adjustEdge, keyStep, pauseShuttle, seekPlayhead, shuttle]);
 
-  function handleApprove(clip: ProjectClip) {
-    approveClip(clip.id, !clip.approved);
-  }
+  const handleSelectClip = useCallback(
+    (clipId: string) => {
+      selectClip(clipId);
+    },
+    [selectClip],
+  );
 
-  function handleRemove(clip: ProjectClip) {
-    removeClip(clip.id);
-    toast(L("Clip removed"), { description: clip.title });
-  }
+  const handleApprove = useCallback(
+    (clip: ProjectClip) => {
+      approveClip(clip.id, !clip.approved);
+    },
+    [approveClip],
+  );
+
+  const handleRemove = useCallback(
+    (clip: ProjectClip) => {
+      const current = useProjectStore.getState().project;
+      if (!current) return;
+      const owningProjectId = current.id;
+      const index = current.clips.findIndex((item) => item.id === clip.id);
+      if (index < 0) return;
+      const removedClip = current.clips[index];
+      const savedSubtitles = current.subtitles[clip.id];
+      const savedInserts = current.inserts?.[clip.id];
+      const savedRender = current.renders?.[clip.id];
+      const savedView = current.view?.[clip.id];
+
+      removeClip(clip.id);
+      toast(L("Clip removed"), {
+        description: removedClip.title,
+        action: {
+          label: L("Undo"),
+          onClick: () => {
+            useProjectStore.setState((state) => {
+              const live = state.project;
+              if (!live || live.id !== owningProjectId) return {};
+              if (live.clips.some((item) => item.id === removedClip.id)) return {};
+              const nextClips = [...live.clips];
+              nextClips.splice(Math.min(index, nextClips.length), 0, removedClip);
+              const nextSubtitles =
+                savedSubtitles !== undefined
+                  ? { ...live.subtitles, [removedClip.id]: savedSubtitles }
+                  : live.subtitles;
+              const nextInserts =
+                savedInserts !== undefined
+                  ? { ...(live.inserts ?? {}), [removedClip.id]: savedInserts }
+                  : live.inserts;
+              const nextRenders =
+                savedRender !== undefined
+                  ? { ...(live.renders ?? {}), [removedClip.id]: savedRender }
+                  : live.renders;
+              const nextView =
+                savedView !== undefined
+                  ? { ...(live.view ?? {}), [removedClip.id]: savedView }
+                  : live.view;
+              const nextTrashed = live.trashedClips
+                ? live.trashedClips.filter((item) => item.id !== removedClip.id)
+                : undefined;
+              return {
+                project: {
+                  ...live,
+                  clips: nextClips,
+                  subtitles: nextSubtitles,
+                  ...(nextInserts !== undefined ? { inserts: nextInserts } : {}),
+                  ...(nextRenders !== undefined ? { renders: nextRenders } : {}),
+                  ...(nextView !== undefined ? { view: nextView } : {}),
+                  ...(nextTrashed !== undefined ? { trashedClips: nextTrashed } : {}),
+                  selectedClipId: removedClip.id,
+                  updatedAt: Date.now(),
+                },
+                dirty: true,
+              };
+            });
+          },
+        },
+      });
+    },
+    [removeClip],
+  );
 
   function moveSelection(direction: -1 | 1) {
     if (!selected) return;
@@ -1025,10 +1134,10 @@ export function Step2Discovery() {
                     clip={clip}
                     index={index}
                     selected={clip.id === selected?.id}
-                    collisions={collidingTitles(clip, clips)}
-                    onSelect={() => selectClip(clip.id)}
-                    onApprove={() => handleApprove(clip)}
-                    onRemove={() => handleRemove(clip)}
+                    collisions={collisionMap.get(clip.id) ?? EMPTY_COLLISIONS}
+                    onSelect={handleSelectClip}
+                    onApprove={handleApprove}
+                    onRemove={handleRemove}
                   />
                 ))}
               </ul>
@@ -1163,7 +1272,7 @@ export function Step2Discovery() {
                 video (NG source path), so the waveform + trim controls sit
                 above the fold on shorter windows. No visual flourish. */}
             {videoSrc ? (
-              <div className="aspect-video w-full overflow-hidden rounded-lg border border-border bg-black">
+              <div className="aspect-video max-h-[45vh] w-full overflow-hidden rounded-lg border border-border bg-black">
                 <VideoPlayer
                   ref={videoRef}
                   src={videoSrc}
@@ -1200,21 +1309,30 @@ export function Step2Discovery() {
                       <Clock3 className="size-3.5 text-muted-foreground" />
                       <span className="text-xs font-medium text-foreground">{L("Edge step size")}</span>
                     </div>
-                    <Switch
-                      checked={editor.edgeShareStep}
-                      onCheckedChange={(checked) => {
-                        if (checked) {
-                          updateEditor({
-                            edgeShareStep: true,
-                            edgeKeyStepSeconds: editor.edgeButtonStepSeconds,
-                          });
-                          setKeyStepDraft(String(editor.edgeButtonStepSeconds));
-                        } else {
-                          updateEditor({ edgeShareStep: false });
-                        }
-                      }}
-                      aria-label="Use the same step for buttons and keys"
-                    />
+                    <div className="flex items-center gap-2">
+                      <Label
+                        htmlFor="edge-share-step"
+                        className="cursor-pointer text-[11px] font-normal text-muted-foreground"
+                      >
+                        {L("Same step")}
+                      </Label>
+                      <Switch
+                        id="edge-share-step"
+                        checked={editor.edgeShareStep}
+                        onCheckedChange={(checked) => {
+                          if (checked) {
+                            updateEditor({
+                              edgeShareStep: true,
+                              edgeKeyStepSeconds: editor.edgeButtonStepSeconds,
+                            });
+                            setKeyStepDraft(String(editor.edgeButtonStepSeconds));
+                          } else {
+                            updateEditor({ edgeShareStep: false });
+                          }
+                        }}
+                        aria-label="Use the same step for buttons and keys"
+                      />
+                    </div>
                   </div>
                   <div className="mt-2 flex items-end gap-2">
                     <div className="min-w-0 flex-1 space-y-1">

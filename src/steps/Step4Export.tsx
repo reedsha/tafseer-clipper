@@ -42,6 +42,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   TEMPLATE_TOKEN_HINTS,
+  insertTemplateToken,
   normalizeOutputDir,
   unknownTemplateTokens,
   defaultOutputDirectory,
@@ -133,6 +134,10 @@ export function Step4Export() {
   const storedJob = useRenderStore((state) => state.job);
   const startRender = useRenderStore((state) => state.startRender);
   const cancelRender = useRenderStore((state) => state.cancelRender);
+  const otherProjectRendering =
+    storedJob.status === "running" &&
+    storedJob.projectId !== null &&
+    storedJob.projectId !== project?.id;
   const job =
     storedJob.projectId === null || storedJob.projectId === project?.id
       ? storedJob
@@ -224,7 +229,10 @@ export function Step4Export() {
     [resolution, arabicSettings, thaiSettings],
   );
 
-  const overlap = useMemo(() => stylesOverlap(styles.arabic, styles.thai), [styles]);
+  const overlap = useMemo(
+    () => stylesOverlap(styles.arabic, styles.thai, sessionConfig.subtitleMaxLines, 1),
+    [styles, sessionConfig.subtitleMaxLines],
+  );
 
   /* --------------------------- file names ----------------------------- */
   const sourcePath = project?.sourcePath ?? null;
@@ -407,7 +415,7 @@ export function Step4Export() {
 
   const running = job.status === "running";
   const resolutionLabel = resolution === "1080x1920" ? L("9:16 Vertical") : L("16:9 Widescreen");
-  const framingLabel = FRAMING_LABELS[framing];
+  const framingLabel = L(FRAMING_LABELS[framing]);
   // Framing only changes the 9:16 canvas; a 16:9 export never letterboxes.
   const framingApplies = resolution === "1080x1920";
   /**
@@ -677,7 +685,7 @@ export function Step4Export() {
                 </div>
                 <Checkbox
                   checked={allSubtitlesSkipped ? false : exportSrt}
-                  disabled={allSubtitlesSkipped}
+                  disabled={allSubtitlesSkipped || running}
                   onCheckedChange={(checked) => updateExportSettings({ exportSrt: checked === true })}
                   aria-label={L("Also export .SRT file")}
                 />
@@ -710,7 +718,7 @@ export function Step4Export() {
                 <Switch
                   checked={useNvenc && encodingAvailable}
                   onCheckedChange={(checked) => updateExportSettings({ useNvenc: checked })}
-                  disabled={!encodingAvailable}
+                  disabled={!encodingAvailable || running}
                   aria-label="Use hardware encoding when available"
                 />
               </div>
@@ -735,6 +743,7 @@ export function Step4Export() {
               <Input
                 id="filename-template"
                 value={template}
+                disabled={running}
                 onChange={(event) => updateExportSettings({ filenameTemplate: event.target.value })}
                 spellCheck={false}
                 className="font-mono text-xs"
@@ -745,8 +754,11 @@ export function Step4Export() {
                     key={hint.token}
                     variant="outline"
                     size="xs"
+                    disabled={running}
                     onClick={() =>
-                      updateExportSettings({ filenameTemplate: `${template}${hint.token}` })
+                      updateExportSettings({
+                        filenameTemplate: insertTemplateToken(template, hint.token),
+                      })
                     }
                     title={hint.description}
                     className="font-mono text-[10px]"
@@ -798,6 +810,7 @@ export function Step4Export() {
                 <Input
                   id="output-dir"
                   value={outputDirDraft}
+                  disabled={running}
                   onChange={(event) => setOutputDirDraft(event.target.value)}
                   onBlur={commitOutputDirDraft}
                   onKeyDown={(event) => {
@@ -812,6 +825,7 @@ export function Step4Export() {
                 <Button
                   variant="outline"
                   size="sm"
+                  disabled={running}
                   className="shrink-0"
                   onClick={() => void chooseOutputFolder()}
                 >
@@ -858,7 +872,7 @@ export function Step4Export() {
                   <p className="flex items-start gap-1.5 text-xs leading-relaxed text-status-warning">
                     <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
                     The two lines overlap by {Math.abs(Math.round(overlap.gap))} px at this font
-                    size. Reduce the font size or the Harakat padding in Settings → 3 · Subtitles.
+                    size. Reduce the font size or the Harakat padding in Subtitles configuration.
                   </p>
                 ) : null}
               </CollapsibleContent>
@@ -907,6 +921,14 @@ export function Step4Export() {
           </div>
 
           <div className="sticky bottom-0 mt-auto space-y-2 border-t border-border bg-background/95 px-4 py-3 backdrop-blur">
+            {otherProjectRendering ? (
+              <p className="flex items-start gap-1.5 text-[11px] leading-relaxed text-status-warning">
+                <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                {L(
+                  "Another session is currently rendering. Wait for it to finish or cancel it from Running tasks.",
+                )}
+              </p>
+            ) : null}
             {running ? (
               <Button variant="outline" className="w-full gap-2" onClick={cancelRender}>
                 <Square className="size-3.5" />
@@ -916,7 +938,7 @@ export function Step4Export() {
               <Button
                 className="w-full gap-2"
                 onClick={handleStartRender}
-                disabled={selectedClips.length === 0}
+                disabled={selectedClips.length === 0 || otherProjectRendering}
               >
                 <Play className="size-4" />
                 Render {selectedClips.length} clip{selectedClips.length === 1 ? "" : "s"}
@@ -978,8 +1000,34 @@ export function Step4Export() {
           ) : job.status === "error" ? (
             <>
               <XCircle className="size-3.5 shrink-0" />
+              {job.rendered > 0 ? (
+                <>
+                  <NumberFlow value={job.rendered} format={{ maximumFractionDigits: 0 }} /> rendered
+                  <span className="text-muted-foreground/50">·</span>
+                </>
+              ) : null}
               <NumberFlow value={job.failed} format={{ maximumFractionDigits: 0 }} /> clip
               {job.failed === 1 ? "" : "s"} failed
+              {job.rendered > 0 ? (
+                <>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={!sidecarOutputDir && !resolvedOutputDir}
+                    onClick={() => void openOutputFolder()}
+                  >
+                    {L("Open folder")}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={!sidecarOutputDir && !resolvedOutputDir}
+                    onClick={() => void copyOutputPath()}
+                  >
+                    {L("Copy path")}
+                  </Button>
+                </>
+              ) : null}
             </>
           ) : (
             <>
@@ -1016,7 +1064,10 @@ export function Step4Export() {
           <Button variant="ghost" size="sm" onClick={() => setStep(3)}>
             {L("Back to subtitles")}
           </Button>
-          {job.status === "done" ? (
+          {(job.status === "done" || job.status === "error") &&
+          !running &&
+          selectedClips.length > 0 &&
+          !otherProjectRendering ? (
             <Button variant="secondary" size="sm" className="gap-1.5" onClick={handleStartRender}>
               <RotateCw className="size-3.5" />
               {L("Render again")}

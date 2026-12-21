@@ -55,7 +55,10 @@ function stepCompletion(
       );
     }
     case 4:
-      return renderDoneForProject;
+      return (
+        renderDoneForProject ||
+        Object.values(project.renders ?? {}).some((record) => record.status === "done")
+      );
   }
 }
 
@@ -122,7 +125,10 @@ export function StepperHeader() {
           but hide the step tabs — there is nothing to step through until a
           session is opened or created. */}
       {project ? (
-        <nav aria-label={L("Wizard steps")} className="relative flex h-full items-end gap-1.5">
+        <nav
+          aria-label={L("Wizard steps")}
+          className="relative flex h-full min-w-0 items-end gap-1.5 overflow-x-auto"
+        >
           {STEPS.map((step) => {
             const active = currentStep === step;
             const done = stepCompletion(step, project, renderDoneForProject);
@@ -271,7 +277,7 @@ export function StepperHeader() {
               type="button"
               variant="ghost"
               size="sm"
-              aria-label={SIDECAR_STATUS_LABEL[sidecar.status]}
+              aria-label={L(SIDECAR_STATUS_LABEL[sidecar.status])}
               onClick={() =>
                 void useSettingsStore.getState().refreshHealth({ restartIfStopped: true })
               }
@@ -279,7 +285,7 @@ export function StepperHeader() {
             >
               <SidecarStatusDot status={sidecar.status} />
               <span className="hidden whitespace-nowrap lg:inline">
-                {SIDECAR_STATUS_LABEL[sidecar.status]}
+                {L(SIDECAR_STATUS_LABEL[sidecar.status])}
               </span>
             </Button>
           </TooltipTrigger>

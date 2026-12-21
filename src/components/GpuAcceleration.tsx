@@ -43,7 +43,7 @@ const DOT_CLASS: Record<AccelerationSummary["state"], string> = {
   unknown: "bg-muted-foreground/30",
 };
 
-/** Compact status line: dot + label, with the detected adapter in a tooltip. */
+/** Compact status line: dot + label, with vendor-neutral runtime detail in a tooltip. */
 export function GpuStatusLine({
   summary,
   className,
@@ -54,11 +54,11 @@ export function GpuStatusLine({
   const line = (
     <span className={cn("inline-flex items-center gap-1.5", className)}>
       <span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", DOT_CLASS[summary.state])} />
-      <span className="text-[11px] text-foreground/90">{summary.label}</span>
+      <span className="text-[11px] text-foreground/90">{L(summary.label)}</span>
     </span>
   );
 
-  if (!summary.gpuName && !summary.cudaRuntime) return line;
+  if (!summary.gpuDetected && !summary.cudaRuntime) return line;
 
   return (
     <Tooltip>
@@ -66,9 +66,9 @@ export function GpuStatusLine({
         <span className="cursor-default">{line}</span>
       </TooltipTrigger>
       <TooltipContent side="bottom" className="max-w-64 text-xs">
-        <span className="block">Detected: {summary.gpuName ?? "GPU"}</span>
+        <span className="block">{L(summary.gpuDetected ? "Supported GPU detected" : "CPU mode active")}</span>
         <span className="block text-muted-foreground">
-          Acceleration runtime: {summary.cudaRuntime ? "installed" : "not installed"}
+          {L("Acceleration runtime")}: {L(summary.cudaRuntime ? "installed" : "not installed")}
         </span>
       </TooltipContent>
     </Tooltip>
@@ -334,11 +334,12 @@ export function GpuInlineHint({ summary }: { summary: AccelerationSummary }) {
         <p className="flex items-start gap-1.5 text-[10px] leading-relaxed text-status-warning">
           <Cpu className="mt-0.5 size-3 shrink-0" />
           <span className="flex-1">
-            A GPU is available but its acceleration runtime is not installed. CPU transcription works
-            meanwhile (slower).
+            {installed
+              ? L("The GPU acceleration runtime is installed. Restart the app to switch transcription to the GPU.")
+              : L("A GPU is available but its acceleration runtime is not installed. CPU transcription works meanwhile (slower).")}
           </span>
         </p>
-        {installed ? null : <GpuPackAction summary={summary} />}
+        <GpuPackAction summary={summary} />
       </div>
     );
   }
@@ -348,8 +349,8 @@ export function GpuInlineHint({ summary }: { summary: AccelerationSummary }) {
       <Cpu className="mt-0.5 size-3 shrink-0" />
       <span>
         {summary.state === "cpu-only"
-          ? "CPU transcription — slower, always available. Enable GPU acceleration in Settings → Main if your machine supports it."
-          : "Local transcription runs on this machine. CPU transcription is always available."}
+          ? L("CPU transcription — slower, always available. Enable GPU acceleration in Settings → GPU acceleration if your machine supports it.")
+          : L("Local transcription runs on this machine. CPU transcription is always available.")}
       </span>
     </p>
   );

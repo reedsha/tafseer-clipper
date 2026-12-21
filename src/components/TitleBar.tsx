@@ -66,11 +66,13 @@ export function TitleBar() {
         if (await win.isMaximized()) {
           if (active) setMaximized(true);
         }
-        unlisten = await win.onResized(() => {
+        const stop = await win.onResized(() => {
           void win.isMaximized().then((value) => {
             if (active) setMaximized(value);
           });
         });
+        if (!active) stop();
+        else unlisten = stop;
       } catch {
         /* API unavailable during teardown — keep the last known icon. */
       }

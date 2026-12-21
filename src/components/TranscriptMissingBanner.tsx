@@ -19,7 +19,7 @@ export function TranscriptMissingBanner() {
   const status = useProjectStore((state) => state.transcriptStatus);
   const project = useProjectStore((state) => state.project);
   const setStep = useProjectStore((state) => state.setStep);
-  const openConfig = useUiStore((state) => state.openConfig);
+  const closeConfig = useUiStore((state) => state.closeConfig);
 
   // A session that was never transcribed has nothing to report.
   const expected = Boolean(project?.transcriptId);
@@ -45,10 +45,9 @@ export function TranscriptMissingBanner() {
         variant="outline"
         size="xs"
         onClick={() => {
-          // Step 1 holds the transcription; its configuration is where the
-          // engine for that job is chosen.
+          // Send the user straight to Step 1 so they can transcribe again.
+          closeConfig();
           setStep(1);
-          openConfig(1);
         }}
       >
         {L("Transcribe again")}

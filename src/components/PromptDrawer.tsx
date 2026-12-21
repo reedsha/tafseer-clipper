@@ -1,5 +1,5 @@
 import { L } from "@/lib/i18n";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Drawer } from "vaul";
 import { toast } from "sonner";
 import { BookmarkPlus, RotateCcw, Save, Trash2, X } from "lucide-react";
@@ -56,20 +56,25 @@ export function PromptDrawer({ open, onOpenChange }: PromptDrawerProps) {
       ? (promptPresets.find((preset) => preset.id === pendingDeleteId) ?? null)
       : null;
 
+  const wasOpenRef = useRef(false);
+
   useEffect(() => {
-    if (!open) return;
-    // Read the presets once at open time (not in the dependency list) so
-    // deleting a row never resets the text the editor is currently typing.
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!justOpened) return;
+    // Read once on false -> true transition so editing or deleting a preset
+    // never resets the text the editor is currently typing.
+    const currentProject = useProjectStore.getState().project;
     const presets = useSettingsStore.getState().promptPresets;
-    const appliedId = useProjectStore.getState().project?.promptPresetId ?? null;
+    const appliedId = currentProject?.promptPresetId ?? null;
     const applied = appliedId
       ? (presets.find((preset) => preset.id === appliedId) ?? null)
       : null;
-    setDraft(project?.basePrompt || applied?.prompt || "");
+    setDraft(currentProject?.basePrompt || applied?.prompt || "");
     setSelectedPresetId(appliedId);
     setPresetName("");
     setPendingDeleteId(null);
-  }, [open, project?.basePrompt, project?.promptPresetId]);
+  }, [open]);
 
   function handleSave() {
     const trimmed = draft.trim();
@@ -359,7 +364,7 @@ export function PromptDrawer({ open, onOpenChange }: PromptDrawerProps) {
           if (!next) setPendingDeleteId(null);
         }}
       >
-        <DialogContent className="z-[55]">
+        <DialogContent overlayClassName="z-[54]" className="z-[55]">
           <DialogHeader>
             <DialogTitle>{L("Delete this preset?")}</DialogTitle>
             <DialogDescription>

@@ -41,6 +41,7 @@ import { SubtitleFrame } from "@/components/subtitles/SubtitleFrame";
 import { importFonts } from "@/lib/api";
 import { describeAcceleration } from "@/lib/acceleration";
 import {
+  insertTemplateToken,
   sanitizeFileNameTemplate,
   TEMPLATE_TOKEN_HINTS,
   unknownTemplateTokens,
@@ -60,9 +61,9 @@ import { useProjectStore } from "@/store/projectStore";
 import { useEditableConfig } from "@/store/sessionConfig";
 import {
   BUILTIN_PRESET_IDS,
+  deleteImportedFontFile,
   useSettingsStore,
   type ArabicStyle,
-  type EditorDefaults,
   type EngineMode,
   type StylePreset,
   type ThaiStyle,
@@ -88,12 +89,14 @@ import {
   presetMatchesStyle,
 } from "@/components/config/shared";
 
-const STAGE_DESCRIPTIONS: Record<WizardStep, string> = {
-  1: L("Speech-to-text engine and model. Changes save automatically."),
-  2: L("Clip finding engine, model and cut buffer. Changes save automatically."),
-  3: L("Fonts, Arabic and Thai typography, style presets, and Arabic verification. Changes save automatically."),
-  4: L("File names, subtitles and export defaults. Changes save automatically."),
-};
+function getStageDescriptions(): Record<WizardStep, string> {
+  return {
+    1: L("Speech-to-text engine and model. Changes save automatically."),
+    2: L("Clip finding engine, model and cut buffer. Changes save automatically."),
+    3: L("Fonts, Arabic and Thai typography, style presets, and Arabic verification. Changes save automatically."),
+    4: L("File names, subtitles and export defaults. Changes save automatically."),
+  };
+}
 
 /**
  * The fixed sample line the Subtitles config preview draws. It is deliberately
@@ -123,7 +126,7 @@ export function StageConfig({ step }: { step: WizardStep }) {
           <h1 className="text-sm font-medium text-foreground">
             {L(`${STEP_LABELS[step]} configuration`)}
           </h1>
-          <p className="text-xs text-muted-foreground">{STAGE_DESCRIPTIONS[step]}</p>
+          <p className="text-xs text-muted-foreground">{getStageDescriptions()[step]}</p>
         </div>
       </header>
 
@@ -180,10 +183,49 @@ function Stage1Config() {
   };
 
   const removeGlossaryEntry = (id: string) => {
-    useSettingsStore.getState().removeGlossaryEntry(id);
+    const settingsState = useSettingsStore.getState();
+    const globalIndex = settingsState.glossary.findIndex((entry) => entry.id === id);
+    const removedGlobal = globalIndex >= 0 ? settingsState.glossary[globalIndex] : null;
+    const localIndex = glossary.findIndex((entry) => entry.id === id);
+    const removedLocal = localIndex >= 0 ? glossary[localIndex] : null;
+    const removed = removedLocal ?? removedGlobal;
+    const owningProjectId = useProjectStore.getState().project?.id ?? null;
+
+    settingsState.removeGlossaryEntry(id);
     if (scopedToSession) {
       updateConfig({ glossary: glossary.filter((entry) => entry.id !== id) });
     }
+    if (!removed) return;
+
+    toast(L("Replacement removed"), {
+      description: removed.find.trim()
+        ? `${removed.find} → ${removed.replace}`
+        : removed.replace || undefined,
+      action: {
+        label: L("Undo"),
+        onClick: () => {
+          useSettingsStore.setState((state) => {
+            if (state.glossary.some((entry) => entry.id === removed.id)) return {};
+            const next = [...state.glossary];
+            const insertAt = globalIndex >= 0 ? Math.min(globalIndex, next.length) : next.length;
+            next.splice(insertAt, 0, removed);
+            return { glossary: next };
+          });
+          if (scopedToSession && owningProjectId) {
+            const liveProject = useProjectStore.getState().project;
+            if (liveProject?.id === owningProjectId) {
+              const currentList = liveProject.config?.glossary ?? [];
+              if (!currentList.some((entry) => entry.id === removed.id)) {
+                const nextLocal = [...currentList];
+                const insertAt = localIndex >= 0 ? Math.min(localIndex, nextLocal.length) : nextLocal.length;
+                nextLocal.splice(insertAt, 0, removed);
+                useProjectStore.getState().updateProjectConfig({ glossary: nextLocal });
+              }
+            }
+          }
+        },
+      },
+    });
   };
 
   /** Where Cloud STT uploads: a dedicated speech service, or the AI connection. */
@@ -275,39 +317,6 @@ function Stage1Config() {
                 ? "Uploads the lecture audio to the speech service below."
                 : "Uses the AI connection saved in Settings. If that account has no speech-to-text API, add a separate speech service here."}
             </p>
-            <Field
-              label="Cloud model"
-              hint={sttConnection.dedicated ? "From the speech service" : L("From your AI connection")}
-            >
-              <ModelSelect
-                source="cloud"
-                label="Cloud speech-to-text model"
-                filter="transcribe"
-                connection={sttConnection.dedicated ? sttConnection : undefined}
-                value={cloudStt.model}
-                onChange={(value) => updateCloudStt({ model: value })}
-              />
-            </Field>
-            <SwitchRow
-              label="Use the same model for Arabic recitation"
-              description="A short Arabic-only clip is re-transcribed when the lecture contains Qur'an, hadith or an Arabic quote. Turn this off if this model cannot transcribe Arabic well."
-              checked={!cloudStt.arabicModel.trim()}
-              onCheckedChange={(checked) =>
-                updateCloudStt({ arabicModel: checked ? "" : cloudStt.model })
-              }
-            />
-            {cloudStt.arabicModel.trim() ? (
-              <Field label="Arabic recitation model" hint="Used only for the Arabic pass">
-                <ModelSelect
-                  source="cloud"
-                  label="Arabic recitation model"
-                  filter="transcribe"
-                  connection={sttConnection.dedicated ? sttConnection : undefined}
-                  value={cloudStt.arabicModel}
-                  onChange={(value) => updateCloudStt({ arabicModel: value })}
-                />
-              </Field>
-            ) : null}
             {sttOpen ? (
               <>
                 <Field label="Speech service address" hint="OpenAI-compatible">
@@ -350,6 +359,39 @@ function Stage1Config() {
                 </Button>
               </div>
             )}
+            <Field
+              label="Cloud model"
+              hint={sttConnection.dedicated ? "From the speech service" : L("From your AI connection")}
+            >
+              <ModelSelect
+                source="cloud"
+                label="Cloud speech-to-text model"
+                filter="transcribe"
+                connection={sttConnection.dedicated ? sttConnection : undefined}
+                value={cloudStt.model}
+                onChange={(value) => updateCloudStt({ model: value })}
+              />
+            </Field>
+            <SwitchRow
+              label="Use the same model for Arabic recitation"
+              description="A short Arabic-only clip is re-transcribed when the lecture contains Qur'an, hadith or an Arabic quote. Turn this off if this model cannot transcribe Arabic well."
+              checked={!cloudStt.arabicModel.trim()}
+              onCheckedChange={(checked) =>
+                updateCloudStt({ arabicModel: checked ? "" : cloudStt.model })
+              }
+            />
+            {cloudStt.arabicModel.trim() ? (
+              <Field label="Arabic recitation model" hint="Used only for the Arabic pass">
+                <ModelSelect
+                  source="cloud"
+                  label="Arabic recitation model"
+                  filter="transcribe"
+                  connection={sttConnection.dedicated ? sttConnection : undefined}
+                  value={cloudStt.arabicModel}
+                  onChange={(value) => updateCloudStt({ arabicModel: value })}
+                />
+              </Field>
+            ) : null}
           </>
         )}
       </Section>
@@ -652,7 +694,7 @@ function PresetSwatch({ preset }: { preset: StylePreset }) {
   const arabicSize = Math.round(Math.min(11, Math.max(7, preset.arabic.fontSize * 0.16)) * 10) / 10;
   const thaiSize = Math.round(Math.min(8, Math.max(5.5, preset.thai.fontSize * 0.16)) * 10) / 10;
   return (
-    <div className="relative flex aspect-video w-full flex-col items-center justify-end gap-[2px] overflow-hidden rounded-[4px] border border-border bg-[#1b1f23] pb-[7%]">
+    <div className="relative flex aspect-video w-full flex-col items-center justify-end gap-[2px] overflow-hidden rounded-[4px] border border-border bg-card pb-[7%]">
       <span
         dir="rtl"
         lang="ar"
@@ -861,9 +903,10 @@ function StylePreviewCanvas({
           {L("Preview")}
         </p>
         <div className="flex items-center gap-2">
-          <label
+          <Label
+            htmlFor="preset-show-clip"
             className={cn(
-              "flex items-center gap-1.5 text-[10px] text-muted-foreground",
+              "flex items-center gap-1.5 text-[10px] font-normal text-muted-foreground",
               !clipAvailable && "opacity-50",
             )}
             title={
@@ -873,6 +916,7 @@ function StylePreviewCanvas({
             }
           >
             <Switch
+              id="preset-show-clip"
               checked={showClip && clipAvailable}
               disabled={!clipAvailable}
               onCheckedChange={onShowClipChange}
@@ -880,7 +924,7 @@ function StylePreviewCanvas({
               size="sm"
             />
             {L("Show clip")}
-          </label>
+          </Label>
           <SegmentedToggle<Resolution>
             label="Preview aspect"
             value={aspect}
@@ -926,24 +970,29 @@ function StylePreviewCanvas({
 function StyleControlsPanel({
   arabic,
   thai,
-  editor,
+  maxCharsPerLine,
+  subtitleMaxLines,
   resolution,
   fontFamilies,
   modified,
   onArabicChange,
   onThaiChange,
-  onEditorChange,
+  onLineBreakingChange,
   className,
 }: {
   arabic: ArabicStyle;
   thai: ThaiStyle;
-  editor: EditorDefaults;
+  maxCharsPerLine: number;
+  subtitleMaxLines: 1 | 2;
   resolution: Resolution;
   fontFamilies: string[];
   modified: boolean;
   onArabicChange: (patch: Partial<ArabicStyle>) => void;
   onThaiChange: (patch: Partial<ThaiStyle>) => void;
-  onEditorChange: (patch: Partial<EditorDefaults>) => void;
+  onLineBreakingChange: (patch: {
+    maxCharsPerLine?: number;
+    subtitleMaxLines?: 1 | 2;
+  }) => void;
   className?: string;
 }) {
   const [tab, setTab] = useState<"arabic" | "thai">("arabic");
@@ -1143,9 +1192,9 @@ function StyleControlsPanel({
               <StyleNumberField
                 label={L("Max characters per line")}
                 ariaLabel={L("Max characters per line")}
-                value={editor.maxCharsPerLine}
+                value={maxCharsPerLine}
                 onChange={(value) =>
-                  onEditorChange({ maxCharsPerLine: Math.round(value) })
+                  onLineBreakingChange({ maxCharsPerLine: Math.round(value) })
                 }
                 limits={NUMERIC_LIMITS.maxCharsPerLine}
                 suffix=" chars"
@@ -1156,13 +1205,13 @@ function StyleControlsPanel({
                 </span>
                 <SegmentedToggle<"1" | "2">
                   label={L("Lines per subtitle")}
-                  value={String(editor.subtitleMaxLines) as "1" | "2"}
+                  value={String(subtitleMaxLines) as "1" | "2"}
                   options={[
                     { value: "2", label: L("Two") },
                     { value: "1", label: L("One") },
                   ]}
                   onChange={(value) =>
-                    onEditorChange({ subtitleMaxLines: value === "1" ? 1 : 2 })
+                    onLineBreakingChange({ subtitleMaxLines: value === "1" ? 1 : 2 })
                   }
                   className="w-full"
                 />
@@ -1170,11 +1219,11 @@ function StyleControlsPanel({
               <LineWidthHint
                 fontFamily={thai.fontFamily}
                 fontSize={thai.fontSize}
-                maxChars={editor.maxCharsPerLine}
+                maxChars={maxCharsPerLine}
                 bold={thai.bold}
                 resolution={resolution}
                 onUseSuggestion={(chars) =>
-                  onEditorChange({ maxCharsPerLine: chars })
+                  onLineBreakingChange({ maxCharsPerLine: chars })
                 }
               />
               <p className="text-[10px] leading-relaxed text-muted-foreground">
@@ -1280,24 +1329,15 @@ function Stage3Config() {
   const [presetName, setPresetName] = useState("");
   const [editingPresetId, setEditingPresetId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  /** Aspect chosen inside the Add-preset window; preview-only, never saved. */
+  /** Aspect chosen inside the preset dialog; preview-only, never saved. */
   const [presetAspect, setPresetAspect] = useState<Resolution>(editor.resolution);
   /** View-only clip frame in the preset preview; never saved in a preset. */
   const [showClip, setShowClip] = useState(false);
-  const presetSnapshotRef = useRef<{
-    hadConfig: boolean;
-    arabic: ArabicStyle;
-    thai: ThaiStyle;
-    activePresetId: string | null;
-    maxCharsPerLine: number;
-    subtitleMaxLines: 1 | 2;
-    /** The defaults as they were, restored when the dialog is cancelled. */
-    globalArabic: ArabicStyle;
-    globalThai: ThaiStyle;
-    globalActivePresetId: string | null;
-    globalMaxCharsPerLine: number;
-    globalSubtitleMaxLines: 1 | 2;
-  } | null>(null);
+  /** Draft state isolated to the preset editor so Cancel never mutates live stores. */
+  const [draftArabic, setDraftArabic] = useState<ArabicStyle>(() => ({ ...arabic }));
+  const [draftThai, setDraftThai] = useState<ThaiStyle>(() => ({ ...thai }));
+  const [draftMaxCharsPerLine, setDraftMaxCharsPerLine] = useState<number>(config.maxCharsPerLine);
+  const [draftSubtitleMaxLines, setDraftSubtitleMaxLines] = useState<1 | 2>(config.subtitleMaxLines);
 
   const fontFamilies = useMemo(() => {
     const families = new Set(SYSTEM_FONTS);
@@ -1314,16 +1354,16 @@ function Stage3Config() {
     : false;
 
   const presetStyles = useMemo(
-    () => resolveSubtitleStyles(presetAspect, arabic, thai),
-    [presetAspect, arabic, thai],
+    () => resolveSubtitleStyles(presetAspect, draftArabic, draftThai),
+    [presetAspect, draftArabic, draftThai],
   );
 
   const editingPreset = editingPresetId
     ? (presets.find((item) => item.id === editingPresetId) ?? null)
     : null;
-  /** The live style drifted from the preset open in the editor. */
+  /** The dialog draft drifted from the preset open in the editor. */
   const editingPresetModified = editingPreset
-    ? !presetMatchesStyle(editingPreset, arabic, thai)
+    ? !presetMatchesStyle(editingPreset, draftArabic, draftThai)
     : false;
 
   /** A paused frame of the selected approved clip, when the session has one. */
@@ -1338,81 +1378,40 @@ function Stage3Config() {
       ? { sourcePath: project.sourcePath, clipStart: previewClip.start }
       : null;
 
-  /** Drag/arrow moves update the live style, so saving a preset captures them. */
+  /** Drag/arrow moves update only the dialog draft until Save. */
   const nudgePreviewLine = (kind: SubtitleLine, delta: number) => {
     if (kind === "arabic") {
-      updateArabic({
-        verticalOffset: nudgeVerticalOffset(
-          "arabic",
-          presetAspect,
-          arabic.verticalOffset,
-          delta,
-        ),
-      });
+      setDraftArabic((current) => ({
+        ...current,
+        verticalOffset: nudgeVerticalOffset("arabic", presetAspect, current.verticalOffset, delta),
+      }));
     } else {
-      updateThai({
-        verticalOffset: nudgeVerticalOffset("thai", presetAspect, thai.verticalOffset, delta),
-      });
+      setDraftThai((current) => ({
+        ...current,
+        verticalOffset: nudgeVerticalOffset("thai", presetAspect, current.verticalOffset, delta),
+      }));
     }
   };
 
   function openPresetDialog(preset: StylePreset | null) {
-    const global = useSettingsStore.getState();
-    presetSnapshotRef.current = {
-      hadConfig: Boolean(useProjectStore.getState().project?.config),
-      arabic: { ...arabic },
-      thai: { ...thai },
-      activePresetId,
-      maxCharsPerLine: config.maxCharsPerLine,
-      subtitleMaxLines: config.subtitleMaxLines,
-      globalArabic: { ...global.arabic },
-      globalThai: { ...global.thai },
-      globalActivePresetId: global.activePresetId,
-      globalMaxCharsPerLine: global.editor.maxCharsPerLine,
-      globalSubtitleMaxLines: global.editor.subtitleMaxLines,
-    };
     if (preset) {
-      applyPreset(preset.id);
+      setDraftArabic({ ...preset.arabic });
+      setDraftThai({ ...preset.thai });
       setEditingPresetId(preset.id);
       setPresetName(preset.name);
     } else {
+      setDraftArabic({ ...arabic });
+      setDraftThai({ ...thai });
       setEditingPresetId(null);
       setPresetName("");
     }
+    setDraftMaxCharsPerLine(config.maxCharsPerLine);
+    setDraftSubtitleMaxLines(config.subtitleMaxLines);
     setPresetAspect(project?.export.resolution ?? editor.resolution);
     setPresetDialogOpen(true);
   }
 
   function cancelPresetDialog() {
-    const snap = presetSnapshotRef.current;
-    presetSnapshotRef.current = null;
-    if (snap) {
-      // The defaults were changed while the dialog was open, so they are
-      // restored together with the session's own copy.
-      useSettingsStore.setState((state) => ({
-        arabic: snap.globalArabic,
-        thai: snap.globalThai,
-        activePresetId: snap.globalActivePresetId,
-        editor: {
-          ...state.editor,
-          maxCharsPerLine: snap.globalMaxCharsPerLine,
-          subtitleMaxLines: snap.globalSubtitleMaxLines,
-        },
-      }));
-      if (scopedToSession) {
-        if (snap.hadConfig) {
-          updateConfig({
-            arabic: { ...snap.arabic },
-            thai: { ...snap.thai },
-            maxCharsPerLine: snap.maxCharsPerLine,
-            subtitleMaxLines: snap.subtitleMaxLines,
-            stylePresetId: snap.activePresetId,
-          });
-        } else {
-          useProjectStore.getState().updateProject({ config: undefined });
-        }
-      }
-    }
     setPresetDialogOpen(false);
   }
 
@@ -1591,9 +1590,31 @@ function Stage3Config() {
                       size="icon-xs"
                       className="ml-0.5 size-4 rounded-sm p-0 text-muted-foreground hover:bg-transparent hover:text-foreground dark:hover:bg-transparent"
                       aria-label={`Remove ${font.family} ${font.style}`}
-                      onClick={() =>
-                        useSettingsStore.getState().removeImportedFont(key)
-                      }
+                      onClick={() => {
+                        const removed = font;
+                        useSettingsStore.getState().removeImportedFont(key, { deleteFile: false });
+                        let undone = false;
+                        let finalized = false;
+                        const finalizeDelete = () => {
+                          if (finalized || undone) return;
+                          finalized = true;
+                          if (removed.path) deleteImportedFontFile(removed.path);
+                        };
+                        toast(L("Font removed"), {
+                          description: `${removed.family} ${removed.style}`,
+                          action: {
+                            label: L("Undo"),
+                            onClick: () => {
+                              undone = true;
+                              finalized = true;
+                              useSettingsStore.getState().setImportedFonts([removed], null);
+                              void loadImportedFonts([removed]);
+                            },
+                          },
+                          onAutoClose: finalizeDelete,
+                          onDismiss: finalizeDelete,
+                        });
+                      }}
                     >
                       <Trash2 className="size-3" />
                     </Button>
@@ -1632,7 +1653,7 @@ function Stage3Config() {
           if (!open) cancelPresetDialog();
         }}
       >
-        <DialogContent className="flex h-[min(92vh,840px)] flex-col gap-0 overflow-hidden p-0 sm:max-w-6xl">
+        <DialogContent className="top-[calc(50%+var(--titlebar-height,0px)/2)] flex h-[min(92vh,840px)] max-h-[calc(100vh-var(--titlebar-height,0px)-24px)] flex-col gap-0 overflow-hidden p-0 sm:max-w-6xl">
           <DialogHeader className="shrink-0 space-y-3 border-b border-border px-5 py-4 pr-12 text-left sm:px-6">
             <div className="space-y-1">
               <DialogTitle>
@@ -1668,7 +1689,8 @@ function Stage3Config() {
               presets={presets}
               editingPresetId={editingPresetId}
               onPick={(preset) => {
-                applyPreset(preset.id);
+                setDraftArabic({ ...preset.arabic });
+                setDraftThai({ ...preset.thai });
                 setEditingPresetId(preset.id);
                 setPresetName(preset.name);
                 setPresetAspect(project?.export.resolution ?? editor.resolution);
@@ -1689,21 +1711,33 @@ function Stage3Config() {
               onShowClipChange={setShowClip}
               clipAvailable={clipPreview !== null}
               clip={clipPreview}
-              offsets={{ arabic: arabic.verticalOffset, thai: thai.verticalOffset }}
+              offsets={{ arabic: draftArabic.verticalOffset, thai: draftThai.verticalOffset }}
               onNudgeLine={nudgePreviewLine}
               className="min-h-[320px] flex-1 lg:min-h-0"
             />
 
             <StyleControlsPanel
-              arabic={arabic}
-              thai={thai}
-              editor={editor}
+              arabic={draftArabic}
+              thai={draftThai}
+              maxCharsPerLine={draftMaxCharsPerLine}
+              subtitleMaxLines={draftSubtitleMaxLines}
               resolution={presetAspect}
               fontFamilies={fontFamilies}
               modified={editingPresetModified}
-              onArabicChange={updateArabic}
-              onThaiChange={updateThai}
-              onEditorChange={updateEditor}
+              onArabicChange={(patch) =>
+                setDraftArabic((current) => ({ ...current, ...patch }))
+              }
+              onThaiChange={(patch) =>
+                setDraftThai((current) => ({ ...current, ...patch }))
+              }
+              onLineBreakingChange={(patch) => {
+                if (patch.maxCharsPerLine !== undefined) {
+                  setDraftMaxCharsPerLine(patch.maxCharsPerLine);
+                }
+                if (patch.subtitleMaxLines !== undefined) {
+                  setDraftSubtitleMaxLines(patch.subtitleMaxLines);
+                }
+              }}
               className="shrink-0 lg:w-[320px] lg:min-h-0 lg:overflow-hidden"
             />
           </div>
@@ -1721,12 +1755,14 @@ function Stage3Config() {
                 disabled={!presetName.trim()}
                 onClick={() => {
                   const name = presetName.trim();
-                  presetSnapshotRef.current = null;
+                  updateArabic(draftArabic);
+                  updateThai(draftThai);
+                  updateEditor({
+                    maxCharsPerLine: draftMaxCharsPerLine,
+                    subtitleMaxLines: draftSubtitleMaxLines,
+                  });
                   if (editingPresetId) {
-                    updatePreset(
-                      editingPresetId,
-                      scopedToSession ? { arabic, thai } : undefined,
-                    );
+                    updatePreset(editingPresetId, { arabic: draftArabic, thai: draftThai });
                     renamePreset(editingPresetId, name);
                     if (scopedToSession) {
                       updateConfig({ stylePresetId: editingPresetId });
@@ -1734,10 +1770,10 @@ function Stage3Config() {
                     setPresetDialogOpen(false);
                     toast.success(L("Style preset updated"), { description: name });
                   } else {
-                    const createdId = createPreset(
-                      name,
-                      scopedToSession ? { arabic, thai } : undefined,
-                    );
+                    const createdId = createPreset(name, {
+                      arabic: draftArabic,
+                      thai: draftThai,
+                    });
                     if (scopedToSession) {
                       updateConfig({ stylePresetId: createdId });
                     }
@@ -1840,7 +1876,7 @@ function Stage4Config() {
               size="xs"
               title={hint.description}
               onClick={() => {
-                const next = `${editor.filenameTemplate}${hint.token}`;
+                const next = insertTemplateToken(editor.filenameTemplate, hint.token);
                 updateEditor({ filenameTemplate: next });
                 applyExportDefaults({ filenameTemplate: next });
               }}

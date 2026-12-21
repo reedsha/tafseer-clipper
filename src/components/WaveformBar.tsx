@@ -60,6 +60,7 @@ export function WaveformBar({
   const loadTokenRef = useRef(0);
   const onSeekRef = useRef(onSeek);
   const playheadRef = useRef(playhead);
+  const hasRenderedOnceRef = useRef(false);
 
   const [ready, setReady] = useState(false);
   // The duration wavesurfer actually loaded (the clip window, not the lecture).
@@ -105,6 +106,8 @@ export function WaveformBar({
 
     const disposers = [
       wavesurfer.on("ready", (durationSeconds) => {
+        if (wavesurferRef.current !== wavesurfer) return;
+        hasRenderedOnceRef.current = true;
         setReady(true);
         setWindowSeconds(durationSeconds);
         setError(null);
@@ -142,6 +145,7 @@ export function WaveformBar({
     const wavesurfer = wavesurferRef.current;
     if (!wavesurfer) return;
     if (peakCount === 0 || duration <= 0 || clipEnd <= clipStart) {
+      hasRenderedOnceRef.current = false;
       setReady(false);
       setWindowSeconds(0);
       setError(null);
@@ -150,8 +154,10 @@ export function WaveformBar({
       wavesurfer.empty();
       return;
     }
-    setReady(false);
-    setWindowSeconds(0);
+    if (!hasRenderedOnceRef.current) {
+      setReady(false);
+      setWindowSeconds(0);
+    }
     setError(null);
     const windowStart = Math.max(0, clipStart);
     const windowEnd = Math.min(duration, clipEnd);

@@ -31,6 +31,7 @@ import {
 } from "@/components/ui/command";
 import { describeAcceleration, isGpuEncodingAvailable } from "@/lib/acceleration";
 import { loadImportedFonts } from "@/lib/fonts";
+import { L } from "@/lib/i18n";
 import {
   isDesktopRuntime,
   openProjectFile,
@@ -72,7 +73,9 @@ export function CommandMenu() {
   const setCommandOpen = useUiStore((state) => state.setCommandOpen);
   const toggleCommand = useUiStore((state) => state.toggleCommand);
   const openSettings = useUiStore((state) => state.openSettings);
+  const setSettingsOpen = useUiStore((state) => state.setSettingsOpen);
   const openConfig = useUiStore((state) => state.openConfig);
+  const closeConfig = useUiStore((state) => state.closeConfig);
   const setAiActivityOpen = useUiStore((state) => state.setAiActivityOpen);
   const sidebarCollapsed = useUiStore((state) => state.sidebarCollapsed);
   const toggleSidebar = useUiStore((state) => state.toggleSidebar);
@@ -259,8 +262,8 @@ export function CommandMenu() {
   const useNvenc = project?.export.useNvenc ?? editor.useNvenc;
   // The stored flag is a preference; show whether GPU encoding is actually in
   // effect, so the palette never claims "on" on a machine falling back to CPU.
-  const hardwareEncodingOn =
-    useNvenc && isGpuEncodingAvailable(describeAcceleration(sidecarHealth));
+  const gpuEncodingAvailable = isGpuEncodingAvailable(describeAcceleration(sidecarHealth));
+  const hardwareEncodingOn = useNvenc && gpuEncodingAvailable;
   const exportSrt = project?.export.exportSrt ?? editor.exportSrt;
   const aspectTarget = resolution === "1080x1920" ? "16:9" : "9:16";
   const nextResolution: Resolution = resolution === "1080x1920" ? "1920x1080" : "1080x1920";
@@ -287,15 +290,21 @@ export function CommandMenu() {
             <CommandItem
               key={step}
               value={`step ${step} ${STEP_LABELS[step]}`}
-              disabled={!project && step !== 1}
-              onSelect={() => run(() => setStep(step))}
+              disabled={!project}
+              onSelect={() =>
+                run(() => {
+                  setSettingsOpen(false);
+                  closeConfig();
+                  setStep(step);
+                })
+              }
             >
               <span className="flex size-4 items-center justify-center rounded-full border border-border text-[10px] tabular-nums text-muted-foreground">
                 {step}
               </span>
-              {STEP_LABELS[step]}
+              {L(STEP_LABELS[step])}
               {step === 2 && subtitleOnly ? (
-                <span className="ml-auto text-[10px] text-muted-foreground">Skipped</span>
+                <span className="ml-auto text-[10px] text-muted-foreground">{L("Skipped")}</span>
               ) : null}
             </CommandItem>
           ))}
@@ -303,17 +312,19 @@ export function CommandMenu() {
 
         <CommandSeparator />
 
-        <CommandGroup heading="Project">
+        <CommandGroup heading={L("Project")}>
           <CommandItem
             value="new session project"
             onSelect={() =>
               run(() => {
+                setSettingsOpen(false);
+                closeConfig();
                 createProject();
               })
             }
           >
             <FilePlus2 />
-            New session
+            {L("New session")}
           </CommandItem>
           <CommandItem
             value="save session project tafseer"
@@ -321,14 +332,20 @@ export function CommandMenu() {
             onSelect={() => run(handleSaveProject)}
           >
             <Save />
-            Save session (.tafseer)
+            {L("Save session (.tafseer)")}
           </CommandItem>
           <CommandItem
             value="open session project tafseer"
-            onSelect={() => run(handleOpenProject)}
+            onSelect={() =>
+              run(() => {
+                setSettingsOpen(false);
+                closeConfig();
+                return handleOpenProject();
+              })
+            }
           >
             <FolderOpen />
-            Open session (.tafseer)
+            {L("Open session (.tafseer)")}
           </CommandItem>
           <CommandItem
             value="export session bundle zip share move"
@@ -358,75 +375,83 @@ export function CommandMenu() {
               onSelect={() => run(() => openSettings(section))}
             >
               <Icon />
-              {label}
+              {L(label)}
             </CommandItem>
           ))}
           {STEPS.map((step) => (
             <CommandItem
               key={`config-${step}`}
               value={`configuration ${step} ${STEP_LABELS[step]}`}
-              disabled={(!project && step !== 1) || (step === 2 && subtitleOnly)}
-              onSelect={() => run(() => openConfig(step))}
+              disabled={!project || (step === 2 && subtitleOnly)}
+              onSelect={() =>
+                run(() => {
+                  setSettingsOpen(false);
+                  openConfig(step);
+                })
+              }
             >
               <Settings2 />
-              {STEP_LABELS[step]} configuration
+              {L(STEP_LABELS[step])} {L("configuration")}
             </CommandItem>
           ))}
         </CommandGroup>
 
         <CommandSeparator />
 
-        <CommandGroup heading="Editor toggles">
+        <CommandGroup heading={L("Editor toggles")}>
           <CommandItem
             value="sessions sidebar toggle collapse expand"
             onSelect={() => run(toggleSidebar)}
           >
             {sidebarCollapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
-            {sidebarCollapsed ? "Show sessions sidebar" : "Hide sessions sidebar"}
+            {sidebarCollapsed ? L("Show sessions sidebar") : L("Hide sessions sidebar")}
           </CommandItem>
           <CommandItem
             value={`aspect ratio ${aspectTarget}`}
             onSelect={() => run(() => setExportDefault({ resolution: nextResolution }))}
           >
             <Captions />
-            Switch to {aspectTarget}
+            {L("Switch to")} {aspectTarget}
           </CommandItem>
           <CommandItem
             value="hardware encoding gpu acceleration nvenc"
+            disabled={!gpuEncodingAvailable}
             onSelect={() => run(() => setExportDefault({ useNvenc: !useNvenc }))}
           >
             <Cpu />
-            Hardware encoding when available: {hardwareEncodingOn ? "on" : "off"}
+            {gpuEncodingAvailable
+              ? `${L("Hardware encoding when available")}: ${hardwareEncodingOn ? L("on") : L("off")}`
+              : L("Hardware encoding: CPU only on this computer")}
           </CommandItem>
           <CommandItem
             value="export srt subtitles"
             onSelect={() => run(() => setExportDefault({ exportSrt: !exportSrt }))}
           >
             <Download />
-            Export .SRT: {exportSrt ? "on" : "off"}
+            {L("Export .SRT")}: {exportSrt ? L("on") : L("off")}
           </CommandItem>
           <CommandItem
             value="whisper unload gpu memory vram"
             onSelect={() => run(() => updateWhisper({ autoUnload: !whisper.autoUnload }))}
           >
             <Gauge />
-            Unload from GPU memory after transcription: {whisper.autoUnload ? "on" : "off"}
+            {L("Unload from GPU memory after transcription")}: {whisper.autoUnload ? L("on") : L("off")}
           </CommandItem>
         </CommandGroup>
 
         <CommandSeparator />
 
-        <CommandGroup heading="App status">
+        <CommandGroup heading={L("App status")}>
           <CommandItem value="health sidecar status" onSelect={() => run(handleHealthCheck)}>
             <Activity />
-            Check that everything is running
+            {L("Check that everything is running")}
           </CommandItem>
           <CommandItem
             value="ai activity recent runs model task"
             onSelect={() => run(() => setAiActivityOpen(true))}
           >
             <History />
-            Show recent AI activity
+            {L("Show recent AI activity")}
           </CommandItem>
         </CommandGroup>
       </CommandList>
