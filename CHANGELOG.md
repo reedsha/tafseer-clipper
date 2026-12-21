@@ -11,6 +11,17 @@ Conventional Commit into `main`, and a `chore(release): vX.Y.Z` pull request
 appears that bumps every version anchor and regenerates this file. Merging that
 pull request creates the `vX.Y.Z` tag and starts the Windows release build.
 
+## [1.2.5](https://github.com/reedsha/tafseer-clipper/compare/v1.2.4...v1.2.5) (2026-12-21)
+
+
+### Bug Fixes
+
+* **backend:** harden timeouts, cancellation, corpus matching, and decision fallbacks ([b5e3d48](https://github.com/reedsha/tafseer-clipper/commit/b5e3d48b4068b212ee9ed31e218c21e587068207))
+* **shell:** add sidecar auth token, CSP, scoped capabilities, and Rust path hardening ([75adea8](https://github.com/reedsha/tafseer-clipper/commit/75adea8877f49bd7b0a1955953f3e4767a086f54))
+* **storage:** harden write queue, autosave, SSE decoding, and task routing ([d8b924b](https://github.com/reedsha/tafseer-clipper/commit/d8b924bdf4149de035e4d7ea3e017a08ff3126bd))
+* **subtitles:** align WYSIWYG layout, RTL shaping, and FFmpeg renderer safety ([ccf2374](https://github.com/reedsha/tafseer-clipper/commit/ccf2374001a48845177e4b91dd9b942af5fe654e))
+* **ui:** reduce step re-renders, fix modal shortcuts, add undo flows, and complete i18n ([ba6d8fc](https://github.com/reedsha/tafseer-clipper/commit/ba6d8fcd408094964084e8d894a90974d98390e5))
+
 ## [1.2.4](https://github.com/reedsha/tafseer-clipper/compare/v1.2.3...v1.2.4) (2026-12-16)
 
 
