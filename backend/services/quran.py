@@ -59,12 +59,31 @@ _TRANSLATION = str.maketrans(
 #: Vocative prefix splitting: Uthmani joins يٰٓأَيُّهَا into one token.
 _VOCATIVE_SPLIT = re.compile(r"يا(?=ايها|اهل|قوم|بني|عباد)")
 
-#: Non-Quranic formula guardrail markers.
-_NON_QURANIC_MARKERS = re.compile(
-    r"(?:قال\s+رسول\s+الله|رواه\s+البخاري|رواه\s+مسلم|رضي\s+الله|"
-    r"صلى\s+الله\s+عليه\s+وسلم|عليه\s+السلام|اللهم\s+إني|رضي\s+الله\s+عنهم|"
-    r"رضي\s+الله\s+عنها|رضي\s+الله\s+عنه)"
+#: Non-Quranic formula guardrail markers (matched against normalized orthographic text).
+_NON_QURANIC_MARKERS_RAW = (
+    "قال رسول الله",
+    "رواه البخاري",
+    "رواه مسلم",
+    "رضي الله",
+    "صلى الله عليه وسلم",
+    "عليه السلام",
+    "اللهم إني",
+    "رضي الله عنهم",
+    "رضي الله عنها",
+    "رضي الله عنه",
 )
+_NON_QURANIC_MARKERS: re.Pattern[str] | None = None
+
+
+def _get_non_quranic_markers() -> re.Pattern[str]:
+    global _NON_QURANIC_MARKERS
+    if _NON_QURANIC_MARKERS is None:
+        normalized = [
+            re.escape(normalize_orthographic(phrase)).replace(r"\ ", r"\s+")
+            for phrase in _NON_QURANIC_MARKERS_RAW
+        ]
+        _NON_QURANIC_MARKERS = re.compile("(?:" + "|".join(normalized) + ")")
+    return _NON_QURANIC_MARKERS
 
 #: Phonetic consonant bucketing (acoustically close letters).
 _PHONETIC_BUCKETS = str.maketrans(
@@ -274,14 +293,21 @@ def _make_ngrams(words: tuple[str, ...], n: int) -> list[tuple[str, ...]]:
 
 
 def _build_char5_index(candidates: list[_Candidate]) -> dict[str, set[int]]:
-    """Pruned character 5-gram index. Drops high-frequency stop-grams."""
+    """Pruned character 5-gram index over single-verse candidates only.
+
+    Multi-verse windows share the same text as their constituent verses, so
+    indexing only single verses cuts build time and RAM by ~3x; retrieval
+    expands matched single verses to overlapping neighbor windows.
+    """
     raw: dict[str, set[int]] = {}
     for idx, cand in enumerate(candidates):
+        if cand.verse_count != 1:
+            continue
         text = " ".join(cand.orth_words)
         for i in range(len(text) - 4):
             gram = text[i : i + 5]
             raw.setdefault(gram, set()).add(idx)
-    # Prune stop-grams appearing in more than 50 candidates.
+    # Prune stop-grams appearing in more than 50 single verses.
     pruned: dict[str, set[int]] = {}
     for gram, ids in raw.items():
         if len(ids) <= 50:
@@ -434,7 +460,6 @@ def _load() -> None:
             for ng in _make_ngrams(cand.phon_words, 2):
                 tier2_bi.setdefault(ng, set()).add(idx)
 
-        _VERSES = verses
         _BY_REFERENCE = by_reference
         _CANDIDATES = candidates
         _TIER1 = tier1
@@ -443,6 +468,8 @@ def _load() -> None:
         _TIER2_BI = tier2_bi
         _CHAR5 = None
         _CHAR5_BUILT = False
+        # Publish `_VERSES` last so lock-free readers never see empty indexes.
+        _VERSES = verses
         logger.info(
             "Loaded Qur'an corpus: %d verses, %d windows, %d candidates",
             len(verses),
@@ -563,7 +590,22 @@ def _retrieve_candidates(orth_words: list[str], phon_words: list[str]) -> list[i
         filtered = Counter(
             {cid: hits for cid, hits in char_counts.items() if hits >= min_hits}
         )
-        return _top_ranked_candidates(filtered or char_counts)
+        single_hits = _top_ranked_candidates(filtered or char_counts, limit=MAX_SW_CANDIDATES)
+        expanded: list[int] = list(single_hits)
+        seen = set(single_hits)
+        matched_refs = {
+            _CANDIDATES[cid].reference for cid in single_hits if cid < len(_CANDIDATES)
+        }
+        # Expand top single-verse hits to overlapping 2/3-verse neighbor windows.
+        for cid, cand in enumerate(_CANDIDATES):
+            if len(expanded) >= MAX_SW_CANDIDATES:
+                break
+            if cid in seen or cand.verse_count == 1:
+                continue
+            if any(ref in matched_refs for ref in cand.orth_word_verses):
+                expanded.append(cid)
+                seen.add(cid)
+        return expanded
 
     # Never scan all 18,366 candidates when every index missed.
     return []
@@ -697,9 +739,8 @@ def match_span(text: str) -> MatchSpanResult | None:
         return None
 
     stripped = text.strip()
-    guardrail = bool(_NON_QURANIC_MARKERS.search(stripped))
-
     orth_query = normalize_orthographic(stripped)
+    guardrail = bool(_get_non_quranic_markers().search(orth_query))
     phon_query = normalize_phonetic(stripped)
     orth_words = orth_query.split()
     phon_words = phon_query.split(" ") if orth_words else []
@@ -764,7 +805,7 @@ def match_span(text: str) -> MatchSpanResult | None:
             orth_score >= 0.96 and full_short_verse
         ):
             tier = "auto"
-        elif orth_score < 0.85 and phon_score >= 0.88:
+        elif orth_score < 0.85 and phon_score >= 0.88 and span_len >= 4:
             tier = "rescue"
         elif orth_score < 0.75 and phon_score < 0.82:
             tier = "reject"

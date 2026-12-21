@@ -153,6 +153,11 @@ def recitation_from_answers(
             continue
         if run_kind is not None and label != run_kind:
             flush()
+        elif run_ids:
+            prev_seg = by_id[run_ids[-1]]
+            curr_seg = by_id[segment_id]
+            if float(curr_seg["start"]) - float(prev_seg["end"]) > 0.75:
+                flush()
         if run_start is None:
             run_start = segment_id
             run_kind = label
@@ -215,7 +220,7 @@ def sentence_breaks_from_answers(
     for name, answer in answers.items():
         if not name.startswith("break_") or answer.noul is not True:
             continue
-        if answer.confidence < 0.5:
+        if answer.confidence < MIN_CONFIDENT:
             continue
         try:
             breaks.add(int(name.removeprefix("break_")))

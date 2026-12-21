@@ -71,12 +71,13 @@ def merge_provider(
     timeout = config.llm_timeout()
 
     if override is not None:
-        base_url = override.base_url or base_url
+        base_url = (override.base_url or "").strip() or base_url
         if override.api_key is not None:
             api_key = override.api_key
-        model = override.model or model
+        model = (override.model or "").strip() or model
         timeout = override.timeout or timeout
 
+    base_url = base_url.strip()
     if not model:
         raise LLMError(
             f"No {model_role} model is configured. Set the model in Settings "
@@ -176,6 +177,9 @@ def _relax_payload(payload: dict[str, Any], body: str) -> bool:
         changed = True
     if "reasoning" in lowered and "reasoning" in payload:
         payload.pop("reasoning", None)
+        changed = True
+    if "temperature" in lowered and "temperature" in payload:
+        payload.pop("temperature", None)
         changed = True
     if "response_format" in lowered and "response_format" in payload:
         payload.pop("response_format", None)
@@ -361,24 +365,25 @@ async def _post_chat_with_client(
 
     # Compatibility with gateways that reject optional keys: a 400 happens
     # before generation, so probing the supported shape is free and only
-    # runs until the provider accepts the payload.
-    for _ in range(4):
+    # caches keys that actually made the request succeed.
+    pending_drops: set[str] = set()
+    for _ in range(5):
         if response.status_code != 400:
             break
         before_keys = set(payload.keys())
         if not _relax_payload(payload, response.text):
             break
-        if cache_key is not None:
-            dropped = _DROPPED_KEYS_CACHE.setdefault(cache_key, set())
-            if "reasoning" in before_keys and "reasoning" not in payload:
-                dropped.add("reasoning")
-            if "response_format" in before_keys and "response_format" not in payload:
-                dropped.add("response_format")
-            if (
-                "max_completion_tokens" in payload
-                and "max_completion_tokens" not in before_keys
-            ):
-                dropped.add("max_completion_tokens")
+        if "reasoning" in before_keys and "reasoning" not in payload:
+            pending_drops.add("reasoning")
+        if "temperature" in before_keys and "temperature" not in payload:
+            pending_drops.add("temperature")
+        if "response_format" in before_keys and "response_format" not in payload:
+            pending_drops.add("response_format")
+        if (
+            "max_completion_tokens" in payload
+            and "max_completion_tokens" not in before_keys
+        ):
+            pending_drops.add("max_completion_tokens")
         try:
             response = await client.post(
                 provider.endpoint,
@@ -388,6 +393,9 @@ async def _post_chat_with_client(
             )
         except httpx.HTTPError as exc:
             raise _transport_error(provider, exc) from exc
+
+    if cache_key is not None and pending_drops and response.status_code < 400:
+        _DROPPED_KEYS_CACHE.setdefault(cache_key, set()).update(pending_drops)
 
     return response
 
@@ -416,9 +424,17 @@ async def chat(
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
     if ollama:
-        payload["options"] = {
-            "num_ctx": provider.context_tokens or DEFAULT_OLLAMA_NUM_CTX
-        }
+        ceiling = provider.context_tokens or DEFAULT_OLLAMA_NUM_CTX
+        if ceiling > 32768:
+            prompt_tokens = sum(
+                _estimate_tokens(message.get("content", "")) + 4 for message in messages
+            )
+            needed = prompt_tokens + max_tokens + PROMPT_SAFETY_TOKENS
+            # Avoid allocating a 128k–1M KV cache for small prompts (VRAM OOM / stalls).
+            rounded = max(32768, ((needed + 4095) // 4096) * 4096)
+            payload["options"] = {"num_ctx": min(ceiling, rounded)}
+        else:
+            payload["options"] = {"num_ctx": ceiling}
     elif disable_reasoning:
         payload["reasoning"] = dict(REASONING_OFF)
 
@@ -431,6 +447,8 @@ async def chat(
                 payload["max_completion_tokens"] = payload.pop("max_tokens")
             if "reasoning" in dropped:
                 payload.pop("reasoning", None)
+            if "temperature" in dropped:
+                payload.pop("temperature", None)
             if "response_format" in dropped:
                 payload.pop("response_format", None)
         response = await _post_chat_with_client(
@@ -500,14 +518,23 @@ def extract_json(text: str) -> dict[str, Any]:
     try:
         parsed = json.loads(cleaned)
     except json.JSONDecodeError:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start == -1 or end <= start:
+        decoder = json.JSONDecoder()
+        parsed = None
+        last_exc: json.JSONDecodeError | None = None
+        pos = cleaned.find("{")
+        while pos != -1:
+            try:
+                candidate, _end = decoder.raw_decode(cleaned, pos)
+                if isinstance(candidate, dict):
+                    parsed = candidate
+                    break
+            except json.JSONDecodeError as exc:
+                last_exc = exc
+            pos = cleaned.find("{", pos + 1)
+        if parsed is None:
+            if last_exc is not None:
+                raise LLMError(f"The LLM returned invalid JSON: {last_exc}") from last_exc
             raise LLMError("The LLM did not return JSON.")
-        try:
-            parsed = json.loads(cleaned[start : end + 1])
-        except json.JSONDecodeError as exc:
-            raise LLMError(f"The LLM returned invalid JSON: {exc}") from exc
 
     if not isinstance(parsed, dict):
         raise LLMError("The LLM returned JSON that is not an object.")
@@ -1124,11 +1151,14 @@ def _plan_selection_batches(
     session_guide: str,
     refinement_note: str,
     context_tokens: int,
+    *,
+    seg_index: _SegmentIndex | None = None,
 ) -> list[list[dict[str, Any]]]:
     """Pack every candidate in O(C + S log S) matching exact token limits."""
     if not candidates:
         return []
-    seg_index = _build_segment_index(segments)
+    if seg_index is None:
+        seg_index = _build_segment_index(segments)
     excerpts = [
         _candidate_excerpt(
             segments,
@@ -1301,10 +1331,17 @@ async def _select_candidates(
     kept and labelled by design.
     """
     current = list(candidates)
+    segment_index = _build_segment_index(segments)
     calls = 0
     while current:
         batches = _plan_selection_batches(
-            current, segments, base_prompt, session_guide, refinement_note, context_tokens
+            current,
+            segments,
+            base_prompt,
+            session_guide,
+            refinement_note,
+            context_tokens,
+            seg_index=segment_index,
         )
         if calls + len(batches) > MAX_EDITORIAL_CALLS:
             if calls == 0:
@@ -1321,7 +1358,6 @@ async def _select_candidates(
             )
             return current
 
-        segment_index = _build_segment_index(segments)
         batch_total = max(1, len(batches))
         if calls == 0:
             _emit_discovery_progress(
@@ -1396,7 +1432,9 @@ def _fit_discovery_window(
     exemplar_block: str,
     context_tokens: int,
 ) -> list[list[dict[str, Any]]]:
-    """Split one window until prompt + reply fits, never dropping a segment."""
+    """Pack one window greedily so prompt + reply fits, never dropping a segment."""
+    if not window:
+        return []
     messages, budget = _window_request(
         window,
         base_prompt,
@@ -1413,29 +1451,99 @@ def _fit_discovery_window(
             "The selected AI model's context is too small for one transcript "
             "segment. Shorten the clip brief or choose a model with a larger context."
         )
-    midpoint = len(window) // 2
-    return [
-        *_fit_discovery_window(
-            window[:midpoint],
-            base_prompt=base_prompt,
-            session_guide=session_guide,
-            refinement_note=refinement_note,
-            excluded_ranges=excluded_ranges,
-            language=language,
-            exemplar_block=exemplar_block,
-            context_tokens=context_tokens,
-        ),
-        *_fit_discovery_window(
-            window[midpoint:],
-            base_prompt=base_prompt,
-            session_guide=session_guide,
-            refinement_note=refinement_note,
-            excluded_ranges=excluded_ranges,
-            language=language,
-            exemplar_block=exemplar_block,
-            context_tokens=context_tokens,
-        ),
-    ]
+    # Single-pass greedy token packing avoids midpoint over-splitting.
+    empty_messages, _ = _window_request(
+        [],
+        base_prompt,
+        session_guide,
+        refinement_note,
+        excluded_ranges,
+        language,
+        exemplar_block,
+    )
+    base_tokens = sum(_estimate_tokens(m.get("content", "")) + 4 for m in empty_messages)
+    chunks: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    current_tokens = 0
+    for segment in window:
+        seg_tokens = _estimate_tokens(str(segment.get("text") or "")) + 10
+        trial_reply = _reply_budget(
+            _window_reply_capacity(current + [segment]),
+            minimum=DISCOVERY_MIN_REPLY_TOKENS,
+        )
+        if base_tokens + current_tokens + seg_tokens + trial_reply + PROMPT_SAFETY_TOKENS <= context_tokens:
+            current.append(segment)
+            current_tokens += seg_tokens
+            continue
+        if not current:
+            # Verify strictly against exact request formatting for a single segment.
+            single_msgs, single_budget = _window_request(
+                [segment],
+                base_prompt,
+                session_guide,
+                refinement_note,
+                excluded_ranges,
+                language,
+                exemplar_block,
+            )
+            if not _messages_fit(single_msgs, single_budget, context_tokens):
+                raise LLMError(
+                    "The selected AI model's context is too small for one transcript "
+                    "segment. Shorten the clip brief or choose a model with a larger context."
+                )
+            chunks.append([segment])
+            continue
+        chunks.append(current)
+        current = [segment]
+        current_tokens = seg_tokens
+    if current:
+        chunks.append(current)
+    # Final safety verify per chunk using exact formatting (splits only if estimate was tight).
+    verified: list[list[dict[str, Any]]] = []
+    for chunk in chunks:
+        c_msgs, c_budget = _window_request(
+            chunk,
+            base_prompt,
+            session_guide,
+            refinement_note,
+            excluded_ranges,
+            language,
+            exemplar_block,
+        )
+        if _messages_fit(c_msgs, c_budget, context_tokens):
+            verified.append(chunk)
+        elif len(chunk) <= 1:
+            raise LLMError(
+                "The selected AI model's context is too small for one transcript "
+                "segment. Shorten the clip brief or choose a model with a larger context."
+            )
+        else:
+            mid = len(chunk) // 2
+            verified.extend(
+                _fit_discovery_window(
+                    chunk[:mid],
+                    base_prompt=base_prompt,
+                    session_guide=session_guide,
+                    refinement_note=refinement_note,
+                    excluded_ranges=excluded_ranges,
+                    language=language,
+                    exemplar_block=exemplar_block,
+                    context_tokens=context_tokens,
+                )
+            )
+            verified.extend(
+                _fit_discovery_window(
+                    chunk[mid:],
+                    base_prompt=base_prompt,
+                    session_guide=session_guide,
+                    refinement_note=refinement_note,
+                    excluded_ranges=excluded_ranges,
+                    language=language,
+                    exemplar_block=exemplar_block,
+                    context_tokens=context_tokens,
+                )
+            )
+    return verified
 
 
 def _fit_discovery_windows(
@@ -1567,6 +1675,8 @@ def _dedupe_overlap_proposals(
 
 def _is_transient_llm_error(exc: LLMError) -> bool:
     msg = str(exc).lower()
+    # Read timeouts and connect errors are deliberately handled once inside
+    # `_post_chat_with_client` (retrying a read timeout doubles billing & wait).
     return any(
         token in msg
         for token in (
@@ -1575,8 +1685,6 @@ def _is_transient_llm_error(exc: LLMError) -> bool:
             "returned 502",
             "returned 503",
             "returned 504",
-            "did not answer within",
-            "could not connect",
         )
     )
 
@@ -1733,9 +1841,18 @@ async def _discover_with_prompts(
             )
             return raw, None, True
 
-    results = await asyncio.gather(
-        *(_run_window(index, window) for index, window in enumerate(effective_windows))
-    )
+    window_tasks = [
+        asyncio.create_task(_run_window(index, window))
+        for index, window in enumerate(effective_windows)
+    ]
+    try:
+        results = await asyncio.gather(*window_tasks)
+    except BaseException:
+        for task in window_tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*window_tasks, return_exceptions=True)
+        raise
 
     proposals: list[Any] = []
     failed_windows = 0
@@ -2227,22 +2344,32 @@ def _sanitize_spans(
 def merge_spans(
     spans: list[dict[str, Any]], *, join_gap: float = 0.75
 ) -> list[dict[str, Any]]:
-    """Merge contiguous spans of the same kind/reference split by a window edge.
+    """Merge contiguous or overlapping spans without mutating caller dicts.
 
-    Overlaps keep the earliest span, exactly like the original audit pass.
+    Contiguous spans with matching kind/reference join directly. Overlapping
+    intervals are always resolved into a single span, preferring any explicit
+    reference and higher confidence.
     """
     merged: list[dict[str, Any]] = []
-    for span in sorted(spans, key=lambda item: item["start"]):
-        if (
-            merged
-            and span["start"] - merged[-1]["end"] <= join_gap
-            and span["kind"] == merged[-1]["kind"]
-            and (span["reference"] or "") == (merged[-1]["reference"] or "")
-        ):
-            merged[-1]["end"] = max(merged[-1]["end"], span["end"])
-            merged[-1]["end_id"] = span["end_id"]
-            merged[-1]["confidence"] = max(merged[-1]["confidence"], span["confidence"])
-            continue
+    for raw in sorted(spans, key=lambda item: item["start"]):
+        span = dict(raw)
+        if merged:
+            prev = merged[-1]
+            same_meta = (
+                span["kind"] == prev["kind"]
+                and (span.get("reference") or "") == (prev.get("reference") or "")
+            )
+            overlaps = span["start"] <= prev["end"]
+            contiguous = same_meta and span["start"] - prev["end"] <= join_gap
+            if overlaps or contiguous:
+                if span["end"] >= prev["end"]:
+                    prev["end"] = span["end"]
+                    prev["end_id"] = span["end_id"]
+                if not (prev.get("reference") or "") and (span.get("reference") or ""):
+                    prev["reference"] = span["reference"]
+                    prev["kind"] = span["kind"]
+                prev["confidence"] = max(prev["confidence"], span["confidence"])
+                continue
         merged.append(span)
     return merged
 
@@ -2299,7 +2426,15 @@ async def audit_arabic(
             return _sanitize_spans(payload, by_id, window_ids)
 
     raise_if_cancelled(cancel_event)
-    per_window = await asyncio.gather(*(_run_audit_window(w) for w in windows))
+    audit_tasks = [asyncio.create_task(_run_audit_window(w)) for w in windows]
+    try:
+        per_window = await asyncio.gather(*audit_tasks)
+    except BaseException:
+        for task in audit_tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*audit_tasks, return_exceptions=True)
+        raise
     spans: list[dict[str, Any]] = []
     for chunk in per_window:
         spans.extend(chunk)
@@ -2431,11 +2566,27 @@ async def group_sentences(
             return groups
 
     raise_if_cancelled(cancel_event)
-    results = await asyncio.gather(*(_run_group_window(w) for w in windows))
+    group_tasks = [asyncio.create_task(_run_group_window(w)) for w in windows]
+    try:
+        results = await asyncio.gather(*group_tasks)
+    except BaseException:
+        for task in group_tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*group_tasks, return_exceptions=True)
+        raise
     mapping: dict[int, int] = {}
     sentence_index = 0
-    for groups in results:
+    for window, groups in zip(windows, results):
         if not groups:
+            # Fill failed individual windows heuristically so segments keep real boundaries.
+            starts, _ = group_sentences_heuristic(window)
+            local_map = rebuild_sentence_map(window, starts)
+            if local_map:
+                max_local = max(local_map.values())
+                for segment_id, local_idx in local_map.items():
+                    mapping[segment_id] = sentence_index + local_idx
+                sentence_index += max_local + 1
             continue
         for group in groups:
             for segment_id in group:
@@ -2478,13 +2629,28 @@ async def audit_arabic_decision(
     spans: list[dict[str, Any]] = []
     unsure: list[dict[str, Any]] = []
     size = tasks.RECITATION_BATCH_SIZE
-    try:
-        for offset in range(0, len(usable), size):
+    batches = [usable[offset : offset + size] for offset in range(0, len(usable), size)]
+    concurrency = 1 if is_ollama_endpoint(provider.base_url, provider.api_key) else 4
+    sem = asyncio.Semaphore(concurrency)
+
+    async def _run_recitation_batch(batch: list[dict[str, Any]]) -> tasks.RecitationClassification:
+        async with sem:
             raise_if_cancelled(cancel_event)
-            batch = usable[offset : offset + size]
             state, questions = tasks.recitation_request(batch)
             answers = await decide(provider, state, questions, cancel_event=cancel_event)
-            classification = tasks.recitation_from_answers(batch, answers)
+            return tasks.recitation_from_answers(batch, answers)
+
+    try:
+        batch_tasks = [asyncio.create_task(_run_recitation_batch(batch)) for batch in batches]
+        try:
+            classifications = await asyncio.gather(*batch_tasks)
+        except BaseException:
+            for task in batch_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*batch_tasks, return_exceptions=True)
+            raise
+        for classification in classifications:
             spans.extend(classification.spans)
             unsure.extend(classification.needs_audit)
     except LLMError as exc:
@@ -2607,22 +2773,38 @@ async def sentence_breaks_decision(
     waiting = sorted(segment_id for segment_id in wanted if segment_id in position)
     breaks: set[int] = set()
     size = tasks.SENTENCE_BATCH_SIZE
-    for offset in range(0, len(waiting), size):
-        raise_if_cancelled(cancel_event)
-        chunk = waiting[offset : offset + size]
-        keep: set[int] = set()
-        for segment_id in chunk:
-            index = position[segment_id]
-            keep.update(
-                range(
-                    max(0, index - SENTENCE_CONTEXT_RADIUS),
-                    min(len(ordered), index + SENTENCE_CONTEXT_RADIUS + 1),
+    chunks = [waiting[offset : offset + size] for offset in range(0, len(waiting), size)]
+    concurrency = 1 if is_ollama_endpoint(provider.base_url, provider.api_key) else 4
+    sem = asyncio.Semaphore(concurrency)
+
+    async def _run_break_chunk(chunk: list[int]) -> set[int]:
+        async with sem:
+            raise_if_cancelled(cancel_event)
+            keep: set[int] = set()
+            for segment_id in chunk:
+                index = position[segment_id]
+                keep.update(
+                    range(
+                        max(0, index - SENTENCE_CONTEXT_RADIUS),
+                        min(len(ordered), index + SENTENCE_CONTEXT_RADIUS + 1),
+                    )
                 )
-            )
-        window = [ordered[index] for index in sorted(keep)]
-        state, questions = tasks.sentence_break_request(window, target_ids=chunk)
-        answers = await decide(provider, state, questions, cancel_event=cancel_event)
-        breaks.update(tasks.sentence_breaks_from_answers(answers))
+            window = [ordered[index] for index in sorted(keep)]
+            state, questions = tasks.sentence_break_request(window, target_ids=chunk)
+            answers = await decide(provider, state, questions, cancel_event=cancel_event)
+            return tasks.sentence_breaks_from_answers(answers)
+
+    chunk_tasks = [asyncio.create_task(_run_break_chunk(chunk)) for chunk in chunks]
+    try:
+        chunk_results = await asyncio.gather(*chunk_tasks)
+    except BaseException:
+        for task in chunk_tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*chunk_tasks, return_exceptions=True)
+        raise
+    for item in chunk_results:
+        breaks.update(item)
     return breaks
 
 
