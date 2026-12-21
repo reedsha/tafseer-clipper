@@ -7,32 +7,26 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: sync-lockfile-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   sync:
     name: Regenerate Cargo.lock on release PRs
     runs-on: windows-latest
-    if: startsWith(github.head_ref, 'release-please--')
+    if: startsWith(github.head_ref, 'release-please--') && github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.head_ref }}
           token: ${{ secrets.GITHUB_TOKEN }}
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - name: Stage placeholder external binaries
-        shell: pwsh
-        run: |
-          # tauri-build validates every bundled resource during cargo check.
-          $triple = "x86_64-pc-windows-msvc"
-          New-Item -ItemType Directory -Force src-tauri/binaries | Out-Null
-          New-Item -ItemType File -Force "src-tauri/binaries/ffmpeg-$triple.exe" | Out-Null
-          New-Item -ItemType File -Force "src-tauri/binaries/ffprobe-$triple.exe" | Out-Null
-          New-Item -ItemType Directory -Force build/sidecar/backend | Out-Null
-          Copy-Item C:\Windows\System32\where.exe build\sidecar\backend\backend.exe -Force
       - name: Regenerate lockfile
         shell: pwsh
         run: |
-          cargo check --manifest-path src-tauri/Cargo.toml
-          if ($LASTEXITCODE -ne 0) { throw "cargo check failed" }
+          cargo update --workspace --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "cargo update --workspace failed" }
       - name: Commit lockfile if changed
         shell: pwsh
         run: |

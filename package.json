@@ -16,10 +16,10 @@
     "tauri": "tauri",
     "typecheck": "tsc --noEmit",
     "lint": "npm run typecheck && npm run lint:py",
-    "lint:py": "py -3.12 -m compileall -q backend || python -m compileall -q backend",
+    "lint:py": "node -e \"const {spawnSync}=require('node:child_process'),fs=require('node:fs');const c=[process.env.PYTHON_BIN?[process.env.PYTHON_BIN]:null,fs.existsSync('.venv/bin/python')?['.venv/bin/python']:null,fs.existsSync('.venv/Scripts/python.exe')?['.venv/Scripts/python.exe']:null,['py','-3.12'],['python3'],['python']].filter(Boolean);const f=c.find(([x,...a])=>spawnSync(x,[...a,'--version'],{stdio:'ignore'}).status===0);if(!f){console.error('Python interpreter not found.');process.exit(1);}const r=spawnSync(f[0],[...f.slice(1),'-m','compileall','-q','backend'],{stdio:'inherit'});process.exit(r.status??1);\"",
     "test": "npm run test:rust && npm run test:backend && npm run test:unit && npm run test:e2e",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml --locked",
-    "test:backend": "py -3.12 backend/test_phase1_e2e.py || python3 backend/test_phase1_e2e.py || python backend/test_phase1_e2e.py",
+    "test:backend": "node -e \"const {spawnSync}=require('node:child_process'),fs=require('node:fs');const c=[process.env.PYTHON_BIN?[process.env.PYTHON_BIN]:null,fs.existsSync('.venv/bin/python')?['.venv/bin/python']:null,fs.existsSync('.venv/Scripts/python.exe')?['.venv/Scripts/python.exe']:null,['py','-3.12'],['python3'],['python']].filter(Boolean);const f=c.find(([x,...a])=>spawnSync(x,[...a,'--version'],{stdio:'ignore'}).status===0);if(!f){console.error('Python interpreter not found.');process.exit(1);}const r=spawnSync(f[0],[...f.slice(1),'backend/test_phase1_e2e.py'],{stdio:'inherit'});process.exit(r.status??1);\"",
     "build:rust": "cargo build --manifest-path src-tauri/Cargo.toml --release --locked"
   },
   "dependencies": {

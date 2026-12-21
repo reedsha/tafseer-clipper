@@ -58,7 +58,11 @@ jobs:
       - name: Install backend deps for E2E (no faster-whisper needed)
         shell: pwsh
         run: |
-          python -m pip install --disable-pip-version-check -q fastapi==0.162.7 "uvicorn[standard]==0.54.0" pydantic==2.14.3 python-multipart==0.0.33 httpx==0.28.1 fonttools==4.68.0
+          $req = Join-Path $env:RUNNER_TEMP "requirements-e2e.txt"
+          python -c "import pathlib, re, sys; skip = {'faster-whisper', 'av', 'pillow', 'numpy'}; lines = [l.strip() for l in pathlib.Path('backend/requirements.txt').read_text(encoding='utf-8').splitlines()]; keep = [l for l in lines if l and not l.startswith('#') and re.split(r'[\[<>=!~]', l, maxsplit=1)[0].strip().lower() not in skip]; pathlib.Path(sys.argv[1]).write_text('\n'.join(keep) + '\n', encoding='utf-8')" $req
+          if ($LASTEXITCODE -ne 0) { throw "Failed to derive E2E requirements" }
+          python -m pip install --disable-pip-version-check -q -r $req
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install E2E backend dependencies" }
       - name: Install Playwright Chromium
         run: pnpm exec playwright install chromium
       - name: Run Playwright unit tests
@@ -145,9 +149,8 @@ jobs:
       - name: cargo check
         working-directory: src-tauri
         run: cargo check --locked
-      # 11 unit tests cover the GPU acceleration-pack downloader/verifier
-      # (manifest parsing, SHA-256 verification, path traversal rejection).
-      # They were previously never executed by any pipeline.
+      # Rust unit tests cover acceleration-pack verification, session storage,
+      # session bundle validation, and DPAPI secret handling.
       - name: cargo test
         working-directory: src-tauri
         run: cargo test --locked

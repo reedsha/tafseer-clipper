@@ -2,7 +2,7 @@
 
 Run this against the **installed** application on a clean VM with no Python, Node,
 Rust or system FFmpeg installed. The product targets **Windows 10 and Windows 11**
-(64-bit), per `tafseer_clipper_master_plan.md:5,14` — so the gate is **two runs**:
+(64-bit), per `AGENTS.md` — so the gate is **two runs**:
 
 1. a clean **Windows 11** VM, and
 2. a clean **Windows 10 21H2 or later** VM.
@@ -21,7 +21,7 @@ supports 8.1+, and WebView2 is installed by the NSIS bootstrapper when missing
       and confirm the build is internal-only. If a credential is ever added,
       require a valid signature and timestamp here instead.
 - [ ] Installer file name matches the tag (`Tafseer Clipper_0.1.0_x64-setup.exe`).
-- [ ] App version shows `0.1.0` in Settings → Storage (Updates) and `GET /health`.
+- [ ] App version shows `0.1.0` in Settings → Updates and `GET /health`.
 - [ ] `THIRD_PARTY_NOTICES.md` is present in the install directory.
 - [ ] The engine is the onedir resource: `backend\backend.exe` and
       `backend\_internal\` exist, and there is **no** `backend.exe` at the
@@ -54,7 +54,7 @@ supports 8.1+, and WebView2 is installed by the NSIS bootstrapper when missing
 - [ ] On a machine **without** the GPU pack: transcription falls back to CPU with a visible "CPU (slower)" state instead of failing the step.
 - [ ] Transcription completes; duration/segment count match the lecture; glossary replacements applied.
 - [ ] Cancel during transcription leaves no orphan `ffmpeg.exe`; error is actionable.
-- [ ] Settings → Main: `[Test Connection]` reaches the configured provider and reports the resolved model; a bad key shows the provider's error.
+- [ ] Settings → AI connection: **Test connection** reaches the configured provider and lists available models without spending tokens; a bad key shows the provider's error.
 - [ ] Prompt preset selection/editing persists across restart.
 
 ## 3. Step 2 — Find Clips
@@ -71,7 +71,7 @@ supports 8.1+, and WebView2 is installed by the NSIS bootstrapper when missing
 - [ ] Imported `.ttf`/`.otf` font appears in the preview typography (FontFace), not a fallback system font.
 - [ ] Thai auto-wrap respects Max Characters Per Line; long captions break instead of overflowing.
 - [ ] `Ctrl+Enter` splits at the cursor into two cues with split text and timing (no duplicated text).
-- [ ] Verify Quran / Fix Arabic round-trips through the provider; failures are actionable.
+- [ ] Check Arabic (`POST /verify-arabic`) matches verses deterministically against the bundled offline Qur'an corpus and leaves non-Qur'anic lines unchanged for manual review (no AI call).
 - [ ] Harakat padding, box opacity and per-line outline colour change **both** preview and burned output.
 - [ ] Safe-zone guides show TikTok/Reels glyphs in 9:16 and hide in 16:9.
 
@@ -110,7 +110,7 @@ supports 8.1+, and WebView2 is installed by the NSIS bootstrapper when missing
 
 ## 7. Updater
 
-- [ ] Settings → Storage → Updates shows the current version and "Check for updates".
+- [ ] Settings → Updates shows the current version and "Check for updates".
 - [ ] With a newer `latest.json` published, the check offers the update, downloads it, installs and relaunches into the new version.
 - [ ] Updater signature verification works (tampered artifact is rejected).
 - [ ] In a browser dev build the Updates section explains that updates are only available in the installed app.
@@ -125,7 +125,7 @@ supports 8.1+, and WebView2 is installed by the NSIS bootstrapper when missing
 
 ## 9. Diagnostics
 
-- [ ] Settings → Storage → "Copy diagnostics" copies a readable bundle (versions, paths, health JSON, platform).
+- [ ] Settings → Engine & diagnostics → "Copy diagnostics" copies a readable bundle (versions, paths, health JSON, platform).
 - [ ] A failed autosave surfaces the `lastAutosaveError` warning row.
 
 ## Sign-off

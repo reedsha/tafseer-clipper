@@ -28,8 +28,10 @@ are tracked in `docs/CICD_AUDIT.md` §5.3:
 - **Configure Authenticode credentials.** Without them the installer is
   unsigned and Windows SmartScreen warns on every install.
   `REQUIRE_CODE_SIGNING=1` already fails the build instead of shipping one.
-- **Point the updater endpoint at a real host.** The configured
-  `https://updates.tafseer-clipper.app/...` does not yet serve `latest.json`.
+- **Updater endpoint:** configured as
+  `https://github.com/reedsha/tafseer-clipper/releases/latest/download/latest.json`
+  in `src-tauri/tauri.conf.json`. Confirm the published release is marked
+  *Latest* (`prerelease=false`, `draft=false`) so the endpoint resolves.
 
 ## 1. One-time setup
 
@@ -176,10 +178,10 @@ warns, so development builds still work.
 
 ## 5. Auto-updater
 
-- Config: `src-tauri/tauri.conf.json` â†’ `plugins.updater`
+- Config: `src-tauri/tauri.conf.json` → `plugins.updater`
   - `pubkey`: minisign public key (must match the private key used at build time)
-  - `endpoints`: `https://updates.tafseer-clipper.app/{{target}}/{{arch}}/{{current_version}}`
-    — **replace with your real hosting URL**.
+  - `endpoints`: `https://github.com/reedsha/tafseer-clipper/releases/latest/download/latest.json`
+    (matches `src-tauri/tauri.conf.json`; rotate the development minisign keypair before a public release).
 - Build-time env: `TAURI_SIGNING_PRIVATE_KEY` (path or key content) and
   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (empty if the key has no password).
   Without them `createUpdaterArtifacts` cannot produce the `.sig` files.
@@ -202,7 +204,7 @@ warns, so development builds still work.
   `tauri-apps/tauri-action` in `.github/workflows/release.yml` generates and
   uploads `latest.json` automatically from the tag.
 - The app checks silently after startup (Tauri only) and offers
-  Settings â†’ Storage â†’ Updates â†’ "Check for updates"; installation is always
+  Settings → Updates → "Check for updates"; installation is always
   user-initiated and ends with "Install & restart".
 
 ## 6. GitHub secrets for the release workflow
@@ -262,7 +264,10 @@ once Authenticode credentials are configured, to restore fail-closed.
 
 ### User data is never touched by an update
 
-An update replaces program files only. The user's lectures live in
+An update replaces program files only. `NSIS_HOOK_PREINSTALL` clears the
+previous `$INSTDIR\backend\` onedir folder before unpacking the new sidecar so
+stale DLLs cannot remain across upgrades, and `NSIS_HOOK_POSTINSTALL` removes
+the legacy root `$INSTDIR\backend.exe`. The user's lectures live in
 `%LOCALAPPDATA%\com.muham.tafseer-clipper\projects\`, outside the install
 folder, and the installer and uninstaller hooks never write there. Verify this
 on a real Windows box before every release:
