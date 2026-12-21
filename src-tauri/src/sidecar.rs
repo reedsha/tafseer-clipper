@@ -12,10 +12,12 @@ use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tauri::{Emitter, Manager};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
@@ -82,6 +84,7 @@ pub(crate) struct SidecarSnapshot {
     pub(crate) phase: SidecarPhase,
     pub(crate) url: Option<String>,
     pub(crate) port: Option<u16>,
+    pub(crate) token: Option<String>,
     pub(crate) generation: u64,
     pub(crate) executable: Option<String>,
     pub(crate) executable_exists: bool,
@@ -99,6 +102,7 @@ impl SidecarSnapshot {
             phase: SidecarPhase::Starting,
             url: None,
             port: None,
+            token: None,
             generation: 0,
             executable: None,
             executable_exists: false,
@@ -109,6 +113,82 @@ impl SidecarSnapshot {
             log_path: log_path.to_string_lossy().into_owned(),
             shell_log_path: shell_log_path.to_string_lossy().into_owned(),
         }
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn fallback_random_bytes() -> [u8; 32] {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = Sha256::new();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let marker = 0u8;
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(counter.to_le_bytes());
+    hasher.update((&marker as *const u8 as usize).to_le_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest[..32]);
+    out
+}
+
+#[cfg(windows)]
+pub(crate) fn generate_auth_token() -> String {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut core::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let mut buf = [0u8; 32];
+    // SAFETY: `buf` is a valid mutable 32-byte allocation and `null_mut()` selects
+    // the system preferred RNG when `BCRYPT_USE_SYSTEM_PREFERRED_RNG` is set.
+    let status = unsafe {
+        BCryptGenRandom(
+            core::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        buf = fallback_random_bytes();
+    }
+    hex_encode(&buf)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn generate_auth_token() -> String {
+    use std::io::Read;
+    let mut buf = [0u8; 32];
+    let ok = std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut buf))
+        .is_ok();
+    if !ok {
+        buf = fallback_random_bytes();
+    }
+    hex_encode(&buf)
+}
+
+fn redact_token(text: &str, token: Option<&str>) -> String {
+    match token {
+        Some(secret) if !secret.is_empty() => text.replace(secret, "[REDACTED]"),
+        _ => text.to_string(),
     }
 }
 
@@ -179,7 +259,7 @@ pub(crate) fn parse_ready_port(text: &str) -> Option<u16> {
 /// sidecar is still booting, marks `__TAFSEER_SIDECAR_PENDING__ = true` so the
 /// renderer waits for `sidecar://status` instead of polling `:8008`.
 pub(crate) fn initialization_script_for_snapshot(snapshot: &SidecarSnapshot) -> String {
-    if let Some(ref url) = snapshot.url {
+    let mut script = if let Some(ref url) = snapshot.url {
         let json_url = serde_json::to_string(url)
             .unwrap_or_else(|_| format!("\"http://127.0.0.1:{FALLBACK_SIDECAR_PORT}\""));
         format!(
@@ -190,7 +270,15 @@ pub(crate) fn initialization_script_for_snapshot(snapshot: &SidecarSnapshot) -> 
         "window.__TAFSEER_SIDECAR_PENDING__ = true;\n".to_string()
     } else {
         "window.__TAFSEER_SIDECAR_PENDING__ = false;\n".to_string()
+    };
+    if let Some(ref token) = snapshot.token {
+        if let Ok(json_token) = serde_json::to_string(token) {
+            script.push_str(&format!(
+                "window.__TAFSEER_SIDECAR_TOKEN__ = {json_token};\n"
+            ));
+        }
     }
+    script
 }
 
 /// Retry/Refresh must never tear down a sidecar that is still starting or healthy.
@@ -370,6 +458,7 @@ impl SidecarManager {
                     phase: SidecarPhase::Missing,
                     url: Some(format!("http://127.0.0.1:{FALLBACK_SIDECAR_PORT}")),
                     port: Some(FALLBACK_SIDECAR_PORT),
+                    token: None,
                     generation: next_gen,
                     executable: executable_str,
                     executable_exists: false,
@@ -389,11 +478,13 @@ impl SidecarManager {
         }
 
         let executable = candidate.expect("executable_exists checked");
+        let auth_token = generate_auth_token();
         let mut command = app
             .shell()
             .command(&executable)
             .env("TAFSEER_HOST", "127.0.0.1")
             .env("TAFSEER_PORT", "0")
+            .env("TAFSEER_AUTH_TOKEN", &auth_token)
             .env("PYTHONUNBUFFERED", "1")
             // The sidecar watches this PID and exits if the shell dies without
             // running its shutdown handler (crash / Task Manager "End task").
@@ -435,6 +526,7 @@ impl SidecarManager {
                         phase: SidecarPhase::Starting,
                         url: None,
                         port: None,
+                        token: Some(auth_token.clone()),
                         generation: next_gen,
                         executable: executable_str,
                         executable_exists: true,
@@ -455,7 +547,7 @@ impl SidecarManager {
                     ),
                 );
                 let _ = app.emit(SIDECAR_STATUS_EVENT, &snapshot);
-                self.spawn_monitor(app.clone(), events, my_gen, shell_log_path);
+                self.spawn_monitor(app.clone(), events, my_gen, shell_log_path, auth_token);
                 snapshot
             }
             Err(error) => {
@@ -471,6 +563,7 @@ impl SidecarManager {
                         phase: SidecarPhase::SpawnError,
                         url: None,
                         port: None,
+                        token: None,
                         generation: next_gen,
                         executable: executable_str,
                         executable_exists: true,
@@ -497,6 +590,7 @@ impl SidecarManager {
         mut events: tauri::async_runtime::Receiver<CommandEvent>,
         my_gen: u64,
         shell_log_path: PathBuf,
+        auth_token: String,
     ) {
         let started_at = Instant::now();
         let timeout_secs = SIDECAR_HANDSHAKE_TIMEOUT.as_secs();
@@ -511,9 +605,10 @@ impl SidecarManager {
                 let recv = tokio::time::timeout(Duration::from_millis(200), events.recv()).await;
                 match recv {
                     Ok(Some(CommandEvent::Stdout(line))) => {
-                        let text = String::from_utf8_lossy(&line);
+                        let raw = String::from_utf8_lossy(&line);
+                        let text = redact_token(&raw, Some(&auth_token));
                         eprintln!("[backend] {}", text.trim_end());
-                        if let Some(port) = parse_ready_port(&text) {
+                        if let Some(port) = parse_ready_port(&raw) {
                             ready_port = Some(port);
                         }
                         if ring.push_chunk(&text) {
@@ -521,15 +616,17 @@ impl SidecarManager {
                         }
                     }
                     Ok(Some(CommandEvent::Stderr(line))) => {
-                        let text = String::from_utf8_lossy(&line);
+                        let raw = String::from_utf8_lossy(&line);
+                        let text = redact_token(&raw, Some(&auth_token));
                         eprintln!("[backend] {}", text.trim_end());
                         if ring.push_chunk(&text) {
                             sync_startup_output(&app, my_gen, &ring);
                         }
                     }
                     Ok(Some(CommandEvent::Error(error))) => {
-                        eprintln!("[backend] {error}");
-                        if ring.push_chunk(&error) {
+                        let safe = redact_token(&error, Some(&auth_token));
+                        eprintln!("[backend] {safe}");
+                        if ring.push_chunk(&safe) {
                             sync_startup_output(&app, my_gen, &ring);
                         }
                     }
@@ -586,12 +683,16 @@ impl SidecarManager {
                 while let Some(event) = events.recv().await {
                     match event {
                         CommandEvent::Stdout(line) => {
-                            eprintln!("[backend] {}", String::from_utf8_lossy(&line).trim_end());
+                            let safe = redact_token(&String::from_utf8_lossy(&line), Some(&auth_token));
+                            eprintln!("[backend] {}", safe.trim_end());
                         }
                         CommandEvent::Stderr(line) => {
-                            eprintln!("[backend] {}", String::from_utf8_lossy(&line).trim_end());
+                            let safe = redact_token(&String::from_utf8_lossy(&line), Some(&auth_token));
+                            eprintln!("[backend] {}", safe.trim_end());
                         }
-                        CommandEvent::Error(error) => eprintln!("[backend] {error}"),
+                        CommandEvent::Error(error) => {
+                            eprintln!("[backend] {}", redact_token(&error, Some(&auth_token)));
+                        }
                         CommandEvent::Terminated(payload) => {
                             eprintln!("[backend] exited (code: {:?})", payload.code);
                             exit_code = payload.code;
@@ -655,6 +756,7 @@ impl SidecarManager {
                     inner.snapshot.phase = SidecarPhase::Timeout;
                     inner.snapshot.url = None;
                     inner.snapshot.port = None;
+                    inner.snapshot.token = None;
                     inner.snapshot.startup_ms = Some(elapsed_ms);
                     inner.snapshot.exit_code = None;
                     inner.snapshot.recent_output = ring.to_vec();
@@ -716,6 +818,7 @@ fn mark_exited_and_cleanup(
             inner.snapshot.phase = SidecarPhase::Exited;
             inner.snapshot.url = None;
             inner.snapshot.port = None;
+            inner.snapshot.token = None;
             inner.snapshot.exit_code = exit_code;
             if let Some(ms) = startup_ms {
                 inner.snapshot.startup_ms = Some(ms);
@@ -773,6 +876,7 @@ mod tests {
             phase,
             url: url.map(str::to_string),
             port: None,
+            token: None,
             generation: 1,
             executable: None,
             executable_exists: true,
@@ -834,6 +938,11 @@ mod tests {
         let failed_script = initialization_script_for_snapshot(&failed);
         assert!(!failed_script.contains("__TAFSEER_SIDECAR_URL__"));
         assert!(failed_script.contains("__TAFSEER_SIDECAR_PENDING__ = false"));
+
+        let mut authed = sample_snapshot(SidecarPhase::Starting, None);
+        authed.token = Some("abc123".to_string());
+        let authed_script = initialization_script_for_snapshot(&authed);
+        assert!(authed_script.contains("window.__TAFSEER_SIDECAR_TOKEN__ = \"abc123\""));
     }
 
     #[test]

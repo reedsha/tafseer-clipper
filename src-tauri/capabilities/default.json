@@ -9,89 +9,69 @@
     "core:window:allow-toggle-maximize",
     "core:window:allow-close",
     "core:window:allow-start-dragging",
-    "opener:default",
+    "opener:allow-reveal-item-in-dir",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://ollama.com/*" },
+        { "url": "https://github.com/reedsha/tafseer-clipper/*" }
+      ]
+    },
     "dialog:default",
     "updater:default",
     "process:default",
     {
       "identifier": "fs:allow-read-text-file",
       "allow": [
-        { "path": "$LOCALDATA/**" },
-        { "path": "$APPDATA/**" },
-        { "path": "$HOME/**" },
-        { "path": "$DOCUMENT/**" }
+        { "path": "$APPLOCALDATA/projects/**" }
       ]
     },
     {
       "identifier": "fs:allow-write-text-file",
       "allow": [
-        { "path": "$LOCALDATA/**" },
-        { "path": "$APPDATA/**" },
-        { "path": "$HOME/**" },
-        { "path": "$DOCUMENT/**" }
+        { "path": "$APPLOCALDATA/projects/**" }
       ]
     },
     {
       "identifier": "fs:allow-mkdir",
       "allow": [
-        { "path": "$LOCALDATA/**" },
-        { "path": "$APPDATA/**" },
-        { "path": "$HOME/**" },
-        { "path": "$DOCUMENT/**" }
+        { "path": "$APPLOCALDATA/projects/**" }
       ]
     },
     {
       "identifier": "fs:allow-exists",
       "allow": [
-        { "path": "$LOCALDATA/**" },
-        { "path": "$APPDATA/**" },
-        { "path": "$HOME/**" },
-        { "path": "$DOCUMENT/**" }
+        { "path": "$APPLOCALDATA/projects/**" }
       ]
     },
     {
       "identifier": "fs:allow-remove",
       "allow": [
-        { "path": "$LOCALDATA/**" },
-        { "path": "$APPDATA/**" },
-        { "path": "$HOME/**" },
-        { "path": "$DOCUMENT/**" }
+        { "path": "$APPLOCALDATA/projects/**" }
       ]
     },
     {
       "identifier": "fs:allow-read-file",
       "allow": [
-        { "path": "$LOCALDATA/**" },
-        { "path": "$APPDATA/**" },
-        { "path": "$HOME/**" },
-        { "path": "$DOCUMENT/**" }
+        { "path": "$APPLOCALDATA/projects/**" }
       ]
     },
     {
       "identifier": "fs:allow-read-dir",
       "allow": [
-        { "path": "$LOCALDATA/**" },
-        { "path": "$APPDATA/**" },
-        { "path": "$HOME/**" },
-        { "path": "$DOCUMENT/**" }
+        { "path": "$APPLOCALDATA/projects/**" }
       ]
     },
     {
       "identifier": "fs:allow-stat",
       "allow": [
-        { "path": "$LOCALDATA/**" },
-        { "path": "$APPDATA/**" },
-        { "path": "$HOME/**" },
-        { "path": "$DOCUMENT/**" }
+        { "path": "$APPLOCALDATA/projects/**" }
       ]
     },
     {
       "identifier": "fs:allow-rename",
       "allow": [
-        { "path": "$LOCALDATA/**" },
-        { "path": "$APPDATA/**" },
-        { "path": "$HOME/**" },
-        { "path": "$DOCUMENT/**" }
+        { "path": "$APPLOCALDATA/projects/**" }
       ]
     }
   ]

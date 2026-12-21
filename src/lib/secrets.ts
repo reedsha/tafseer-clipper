@@ -23,6 +23,12 @@ export interface DesktopSecrets {
 }
 
 let persistSeq = 0;
+let persistChain: Promise<boolean> = Promise.resolve(true);
+let legacySnapshot: {
+  cloudApiKey: string;
+  cloudSttApiKey: string;
+  hasLegacyInSettings: boolean;
+} | null = null;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -34,13 +40,16 @@ async function protectSecret(plaintext: string): Promise<string> {
   return invoke<string>("protect_secret", { plaintext });
 }
 
-async function unprotectSecret(ciphertext: string): Promise<string> {
-  if (!ciphertext) return "";
+async function unprotectSecret(
+  ciphertext: string,
+): Promise<{ ok: true; value: string } | { ok: false }> {
+  if (!ciphertext) return { ok: true, value: "" };
   try {
     const { invoke } = await import("@tauri-apps/api/core");
-    return await invoke<string>("unprotect_secret", { ciphertext });
-  } catch {
-    return "";
+    return { ok: true, value: await invoke<string>("unprotect_secret", { ciphertext }) };
+  } catch (error) {
+    console.warn("Could not unseal a saved API key; leaving the sealed value intact.", error);
+    return { ok: false };
   }
 }
 
@@ -70,6 +79,15 @@ function readLegacyPlaintextKeys(): {
   }
 }
 
+/**
+ * Snapshot legacy plaintext keys before Zustand `persist` can rewrite
+ * `tafseer.settings.v1` through `partialize`.
+ */
+export function captureLegacyPlaintextKeysOnce(): void {
+  if (legacySnapshot !== null || !isDesktopRuntime()) return;
+  legacySnapshot = readLegacyPlaintextKeys();
+}
+
 function scrubLegacyPlaintextKeys(): void {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
@@ -94,34 +112,41 @@ function scrubLegacyPlaintextKeys(): void {
 }
 
 /** Seal and persist both API keys in `tafseer.secrets.v1` on desktop. */
-export async function persistDesktopSecrets(
+export function persistDesktopSecrets(
   cloudApiKey: string,
   cloudSttApiKey: string,
-): Promise<void> {
-  if (!isDesktopRuntime()) return;
+): Promise<boolean> {
+  if (!isDesktopRuntime()) return Promise.resolve(true);
   const seq = ++persistSeq;
-  try {
-    const [sealedCloud, sealedStt] = await Promise.all([
-      protectSecret(cloudApiKey),
-      protectSecret(cloudSttApiKey),
-    ]);
-    if (seq !== persistSeq) return;
-    if (!sealedCloud && !sealedStt) {
-      localStorage.removeItem(SECRETS_STORAGE_KEY);
-      return;
+  const run = persistChain.then(async () => {
+    try {
+      const [sealedCloud, sealedStt] = await Promise.all([
+        protectSecret(cloudApiKey),
+        protectSecret(cloudSttApiKey),
+      ]);
+      if (seq !== persistSeq) return true;
+      if (!sealedCloud && !sealedStt) {
+        localStorage.removeItem(SECRETS_STORAGE_KEY);
+        return true;
+      }
+      const payload: SealedSecretsRecord = {};
+      if (sealedCloud) payload.cloudApiKey = sealedCloud;
+      if (sealedStt) payload.cloudSttApiKey = sealedStt;
+      localStorage.setItem(SECRETS_STORAGE_KEY, JSON.stringify(payload));
+      return true;
+    } catch (error) {
+      console.warn("Could not seal API keys; keeping runtime copy in memory only.", error);
+      return false;
     }
-    const payload: SealedSecretsRecord = {};
-    if (sealedCloud) payload.cloudApiKey = sealedCloud;
-    if (sealedStt) payload.cloudSttApiKey = sealedStt;
-    localStorage.setItem(SECRETS_STORAGE_KEY, JSON.stringify(payload));
-  } catch {
-    /* DPAPI / storage unavailable — keep runtime working with in-memory keys. */
-  }
+  });
+  persistChain = run;
+  return run;
 }
 
 /**
  * Load DPAPI-sealed API keys on desktop boot, migrating any legacy plaintext
- * keys left in `tafseer.settings.v1` and scrubbing the plaintext copy.
+ * keys left in `tafseer.settings.v1` and scrubbing the plaintext copy only
+ * after sealing succeeds.
  */
 export async function loadDesktopSecrets(): Promise<{
   secrets: DesktopSecrets;
@@ -131,6 +156,7 @@ export async function loadDesktopSecrets(): Promise<{
     return { secrets: { cloudApiKey: "", cloudSttApiKey: "" }, migrated: false };
   }
 
+  captureLegacyPlaintextKeysOnce();
   let stored: SealedSecretsRecord = {};
   try {
     const raw = localStorage.getItem(SECRETS_STORAGE_KEY);
@@ -147,11 +173,14 @@ export async function loadDesktopSecrets(): Promise<{
     stored = {};
   }
 
-  const [sealedCloudPlain, sealedSttPlain] = await Promise.all([
+  const [sealedCloudRes, sealedSttRes] = await Promise.all([
     unprotectSecret(stored.cloudApiKey ?? ""),
     unprotectSecret(stored.cloudSttApiKey ?? ""),
   ]);
-  const legacy = readLegacyPlaintextKeys();
+  const legacy = legacySnapshot ?? readLegacyPlaintextKeys();
+  const sealedCloudPlain = sealedCloudRes.ok ? sealedCloudRes.value : "";
+  const sealedSttPlain = sealedSttRes.ok ? sealedSttRes.value : "";
+  const unsealFailed = !sealedCloudRes.ok || !sealedSttRes.ok;
 
   const secrets: DesktopSecrets = {
     cloudApiKey: sealedCloudPlain || legacy.cloudApiKey,
@@ -159,17 +188,20 @@ export async function loadDesktopSecrets(): Promise<{
   };
 
   const needsSeal =
-    (!stored.cloudApiKey && Boolean(legacy.cloudApiKey)) ||
-    (!stored.cloudSttApiKey && Boolean(legacy.cloudSttApiKey));
+    !unsealFailed &&
+    ((!stored.cloudApiKey && Boolean(legacy.cloudApiKey)) ||
+      (!stored.cloudSttApiKey && Boolean(legacy.cloudSttApiKey)));
+  let sealedOk = !needsSeal;
   if (needsSeal) {
-    await persistDesktopSecrets(secrets.cloudApiKey, secrets.cloudSttApiKey);
+    sealedOk = await persistDesktopSecrets(secrets.cloudApiKey, secrets.cloudSttApiKey);
   }
-  if (legacy.hasLegacyInSettings) {
+  if (legacy.hasLegacyInSettings && sealedOk && !unsealFailed) {
     scrubLegacyPlaintextKeys();
+    legacySnapshot = { cloudApiKey: "", cloudSttApiKey: "", hasLegacyInSettings: false };
   }
 
   return {
     secrets,
-    migrated: needsSeal || legacy.hasLegacyInSettings,
+    migrated: (needsSeal && sealedOk) || (legacy.hasLegacyInSettings && sealedOk && !unsealFailed),
   };
 }

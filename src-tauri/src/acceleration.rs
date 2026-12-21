@@ -39,6 +39,37 @@ const ACCEL_DIR_NAME: &str = "accel";
 /// Emit progress at most roughly this often (about 10 events per second).
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_ACCEL_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+const CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_REDIRECTS: usize = 5;
+
+const WINDOWS_RESERVED_STEMS: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    WINDOWS_RESERVED_STEMS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(stem))
+}
+
+fn canonical_installed_dir(root: &Path, marker: &AccelerationMarker) -> Option<PathBuf> {
+    if validate_version(&marker.version).is_err() {
+        return None;
+    }
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    let candidate = PathBuf::from(&marker.dir);
+    let canon_dir = std::fs::canonicalize(&candidate).ok()?;
+    if canon_dir != canon_root && canon_dir.starts_with(&canon_root) && canon_dir.is_dir() {
+        Some(crate::strip_windows_verbatim(canon_dir))
+    } else {
+        None
+    }
+}
+
 /// Guards against two simultaneous downloads clobbering the same temp dir.
 static DOWNLOAD_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
@@ -121,11 +152,11 @@ pub(crate) fn accel_root(app: &AppHandle) -> PathBuf {
 }
 
 /// Absolute path of the installed pack, when the marker exists and its
-/// directory is still on disk. `None` means "CPU fallback" — never an error.
+/// directory is still on disk inside the acceleration root. `None` means "CPU fallback".
 pub fn installed_cuda_dir(app: &AppHandle) -> Option<PathBuf> {
-    let marker = read_marker(&accel_root(app))?;
-    let dir = PathBuf::from(marker.dir);
-    dir.is_dir().then_some(dir)
+    let root = accel_root(app);
+    let marker = read_marker(&root)?;
+    canonical_installed_dir(&root, &marker)
 }
 
 /* -------------------------------------------------------------------------- */
@@ -211,6 +242,15 @@ where
 
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                return attempt.error("Too many redirects while downloading the GPU acceleration pack.");
+            }
+            match ensure_allowed_url(attempt.url()) {
+                Ok(()) => attempt.follow(),
+                Err(message) => attempt.error(message),
+            }
+        }))
         .build()
         .map_err(|error| format!("Could not create the HTTP client: {error}"))?;
 
@@ -228,15 +268,20 @@ where
     std::fs::create_dir_all(root)
         .map_err(|error| format!("Could not create {}: {error}", root.display()))?;
 
-    let tmp_dir = root.join(format!("{}.tmp", manifest.version));
-    let final_dir = root.join(&manifest.version);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let tmp_dir = root.join(format!("{}-{nonce}.tmp", manifest.version));
+    let base_final_dir = root.join(&manifest.version);
+    // Avoid deleting an existing directory that a running sidecar may still hold DLLs from.
+    let final_dir = if base_final_dir.exists() {
+        root.join(format!("{}-{nonce}", manifest.version))
+    } else {
+        base_final_dir
+    };
     if tmp_dir.exists() {
-        std::fs::remove_dir_all(&tmp_dir).map_err(|error| {
-            format!(
-                "Could not clear the previous partial download at {}: {error}",
-                tmp_dir.display()
-            )
-        })?;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
     std::fs::create_dir_all(&tmp_dir)
         .map_err(|error| format!("Could not create {}: {error}", tmp_dir.display()))?;
@@ -255,17 +300,6 @@ where
         return Err(error);
     }
 
-    // Swap the verified pack into place. Windows cannot rename over an existing
-    // directory, so drop the previous copy of this version first.
-    if final_dir.exists() {
-        if let Err(error) = std::fs::remove_dir_all(&final_dir) {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(format!(
-                "Could not replace the previous GPU acceleration pack at {}: {error}",
-                final_dir.display()
-            ));
-        }
-    }
     if let Err(error) = std::fs::rename(&tmp_dir, &final_dir) {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(format!(
@@ -298,6 +332,17 @@ where
         return Err(error);
     }
 
+    // Best-effort cleanup of older unused pack folders (locked DLLs simply remain until next update).
+    if let Ok(entries) = std::fs::read_dir(root) {
+        let keep_name = final_dir.file_name().map(|n| n.to_os_string());
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.file_name().map(|n| n.to_os_string()) != keep_name {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
+
     on_progress(AccelerationProgress {
         phase: "installed",
         file: None,
@@ -314,7 +359,7 @@ async fn fetch_manifest(
     client: &Client,
     manifest_url: &Url,
 ) -> Result<AccelerationManifest, String> {
-    let response = client
+    let mut response = client
         .get(manifest_url.clone())
         .timeout(Duration::from_secs(120))
         .send()
@@ -328,11 +373,18 @@ async fn fetch_manifest(
             response.status()
         ));
     }
-    let body = response
-        .text()
+    let mut body = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(CHUNK_TIMEOUT, response.chunk())
         .await
-        .map_err(|error| format!("Could not read the GPU acceleration manifest: {error}"))?;
-    serde_json::from_str(&body)
+        .map_err(|_| "Timed out while reading the GPU acceleration manifest.".to_string())?
+        .map_err(|error| format!("Could not read the GPU acceleration manifest: {error}"))?
+    {
+        if (body.len() as u64).saturating_add(chunk.len() as u64) > MAX_MANIFEST_BYTES {
+            return Err("The GPU acceleration manifest exceeds the 1 MB limit.".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body)
         .map_err(|error| format!("The GPU acceleration manifest is not valid JSON: {error}"))
 }
 
@@ -379,11 +431,19 @@ where
                     format!("Could not create {}: {error}", destination.display())
                 })?,
         );
-        while let Some(chunk) = response
-            .chunk()
+        let mut file_written: u64 = 0;
+        while let Some(chunk) = tokio::time::timeout(CHUNK_TIMEOUT, response.chunk())
             .await
+            .map_err(|_| format!("Downloading {} timed out waiting for data.", file.name))?
             .map_err(|error| format!("Downloading {} was interrupted: {error}", file.name))?
         {
+            file_written = file_written.saturating_add(chunk.len() as u64);
+            if file_written > MAX_ACCEL_FILE_BYTES {
+                return Err(format!(
+                    "File {} exceeds the 1 GB size limit.",
+                    file.name
+                ));
+            }
             hasher.update(&chunk);
             sink.write_all(&chunk).await.map_err(|error| {
                 format!("Could not write {}: {error}", destination.display())
@@ -402,6 +462,13 @@ where
             .await
             .map_err(|error| format!("Could not finish writing {}: {error}", destination.display()))?;
         drop(sink);
+
+        if file.size > 0 && file_written != file.size {
+            return Err(format!(
+                "Size mismatch for {}: expected {} bytes, got {} bytes.",
+                file.name, file.size, file_written
+            ));
+        }
 
         on_progress(AccelerationProgress {
             phase: "verify",
@@ -438,10 +505,9 @@ fn marker_status(root: &Path) -> AccelerationStatus {
     let Some(marker) = read_marker(root) else {
         return AccelerationStatus::not_installed();
     };
-    let dir = PathBuf::from(&marker.dir);
-    if !dir.is_dir() {
+    let Some(canon_dir) = canonical_installed_dir(root, &marker) else {
         return AccelerationStatus::not_installed();
-    }
+    };
     let size_bytes = if marker.total_size > 0 {
         marker.total_size
     } else {
@@ -450,26 +516,15 @@ fn marker_status(root: &Path) -> AccelerationStatus {
     AccelerationStatus {
         installed: true,
         version: Some(marker.version),
-        dir: Some(marker.dir),
+        dir: Some(canon_dir.to_string_lossy().into_owned()),
         size_bytes,
     }
 }
 
 fn write_marker(root: &Path, marker: &AccelerationMarker) -> Result<(), String> {
-    std::fs::create_dir_all(root)
-        .map_err(|error| format!("Could not create {}: {error}", root.display()))?;
     let json = serde_json::to_vec_pretty(marker)
         .map_err(|error| format!("Could not serialize the acceleration marker: {error}"))?;
-    let target = root.join(MARKER_FILE);
-    let temporary = root.join(format!("{MARKER_FILE}.tmp"));
-    std::fs::write(&temporary, json)
-        .map_err(|error| format!("Could not write {}: {error}", temporary.display()))?;
-    if target.exists() {
-        std::fs::remove_file(&target)
-            .map_err(|error| format!("Could not replace {}: {error}", target.display()))?;
-    }
-    std::fs::rename(&temporary, &target)
-        .map_err(|error| format!("Could not finalize {}: {error}", target.display()))
+    crate::session_store::atomic_write(&root.join(MARKER_FILE), &json, false)
 }
 
 /* -------------------------------------------------------------------------- */
@@ -494,12 +549,19 @@ fn validate_manifest(manifest: &AccelerationManifest) -> Result<(), String> {
 }
 
 /// The version becomes a directory name, so reject anything that could escape
-/// the acceleration root or collide with Windows path syntax.
+/// the acceleration root or collide with Windows path syntax or `current.json`.
 fn validate_version(version: &str) -> Result<(), String> {
     if version.is_empty() || version.len() > 64 {
         return Err("The GPU acceleration manifest has an invalid version string.".to_string());
     }
-    if version == "." || version == ".." || version.contains("..") {
+    if version == "."
+        || version == ".."
+        || version.contains("..")
+        || version.eq_ignore_ascii_case(MARKER_FILE)
+        || version.ends_with('.')
+        || version.ends_with(' ')
+        || is_windows_reserved_name(version)
+    {
         return Err(format!(
             "The GPU acceleration manifest version '{version}' is not a valid directory name."
         ));
@@ -519,44 +581,65 @@ fn validate_version(version: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Manifest file names are joined onto the temp directory: only plain relative
-/// components are allowed (`bin/foo.dll` is fine, `../foo.dll` is not).
+/// Manifest file names must be flat `.dll` filenames with no subdirectories or
+/// Windows-unsafe segments.
 fn safe_relative_path(name: &str) -> Result<PathBuf, String> {
-    if name.trim().is_empty() {
-        return Err("The GPU acceleration manifest contains a file with an empty name.".to_string());
-    }
-    let path = Path::new(name);
-    if path.is_absolute() {
+    if name.trim().is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.chars().any(|ch| ch.is_control())
+        || name.ends_with('.')
+        || name.ends_with(' ')
+        || is_windows_reserved_name(name)
+    {
         return Err(format!(
-            "The GPU acceleration manifest file '{name}' must be a relative path."
+            "The GPU acceleration manifest file '{name}' must be a flat .dll filename."
         ));
     }
-    let mut clean = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => clean.push(part),
-            _ => {
-                return Err(format!(
-                    "The GPU acceleration manifest file '{name}' must not contain '.' or '..' path segments."
+    let path = Path::new(name);
+    let mut components = path.components();
+    let Some(Component::Normal(part)) = components.next() else {
+        return Err(format!(
+            "The GPU acceleration manifest file '{name}' must be a flat .dll filename."
+        ));
+    };
+    if components.next().is_some() {
+        return Err(format!(
+            "The GPU acceleration manifest file '{name}' must not contain subdirectories."
+        ));
+    }
+    let is_dll = Path::new(part)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"));
+    if !is_dll {
+        return Err(format!(
+            "The GPU acceleration manifest file '{name}' must end in .dll."
+        ));
+    }
+    Ok(PathBuf::from(part))
+}
+
+/// Allowlisted HTTPS release hosts only; plain HTTP only for loopback test servers.
+fn ensure_allowed_url(url: &Url) -> Result<(), String> {
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    match url.scheme() {
+        "https" => {
+            let allowed = (host == "github.com"
+                && url.path().starts_with("/reedsha/tafseer-clipper/"))
+                || host == "objects.githubusercontent.com"
+                || host == "release-assets.githubusercontent.com";
+            if allowed {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Refusing to download the GPU acceleration pack from untrusted host '{host}'."
                 ))
             }
         }
-    }
-    if clean.as_os_str().is_empty() {
-        return Err(format!(
-            "The GPU acceleration manifest file '{name}' is not a valid path."
-        ));
-    }
-    Ok(clean)
-}
-
-/// HTTPS everywhere; plain HTTP only for loopback hosts (local test servers).
-fn ensure_allowed_url(url: &Url) -> Result<(), String> {
-    match url.scheme() {
-        "https" => Ok(()),
         "http" => {
-            let host = url.host_str().unwrap_or_default();
-            let loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
+            let loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
             if loopback {
                 Ok(())
             } else {
@@ -802,7 +885,7 @@ mod tests {
                 "total_size": 42,
                 "files": [
                     {
-                        "name": "bin/cudart64_12.dll",
+                        "name": "cudart64_12.dll",
                         "url": "files/cudart64_12.dll",
                         "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
                         "size": 42
@@ -816,36 +899,59 @@ mod tests {
         assert_eq!(manifest.files.len(), 1);
         validate_manifest(&manifest).expect("manifest is valid");
 
-        let base = Url::parse("https://updates.example.com/accel/manifest.json").expect("base url");
+        let base = Url::parse(
+            "https://github.com/reedsha/tafseer-clipper/releases/latest/download/accel-manifest.json",
+        )
+        .expect("base url");
         let resolved = resolve_file_url(&base, &manifest.files[0].url).expect("resolve");
         assert_eq!(
             resolved.as_str(),
-            "https://updates.example.com/accel/files/cudart64_12.dll"
+            "https://github.com/reedsha/tafseer-clipper/releases/latest/download/files/cudart64_12.dll"
         );
-        let absolute = resolve_file_url(&base, "https://cdn.example.com/cudart.dll").expect("resolve");
-        assert_eq!(absolute.as_str(), "https://cdn.example.com/cudart.dll");
+        let absolute =
+            resolve_file_url(&base, "https://objects.githubusercontent.com/cudart.dll")
+                .expect("resolve");
+        assert_eq!(
+            absolute.as_str(),
+            "https://objects.githubusercontent.com/cudart.dll"
+        );
+        assert!(resolve_file_url(&base, "https://evil.example.com/cudart.dll").is_err());
     }
 
     #[test]
     fn unsafe_manifest_paths_and_versions_are_rejected() {
         assert!(safe_relative_path("../evil.dll").is_err());
-        assert!(safe_relative_path("bin/../../evil.dll").is_err());
+        assert!(safe_relative_path("bin/cudart64_12.dll").is_err());
         assert!(safe_relative_path("C:\\Windows\\evil.dll").is_err());
         assert!(safe_relative_path("/etc/passwd").is_err());
+        assert!(safe_relative_path("payload.exe").is_err());
+        assert!(safe_relative_path("CON.dll").is_err());
+        assert!(safe_relative_path("bad.dll.").is_err());
         assert!(safe_relative_path("").is_err());
-        assert!(safe_relative_path("bin/cudart64_12.dll").is_ok());
+        assert!(safe_relative_path("cudart64_12.dll").is_ok());
         assert!(validate_version("../1.0").is_err());
         assert!(validate_version("1.0/2").is_err());
+        assert!(validate_version("current.json").is_err());
+        assert!(validate_version("CON").is_err());
+        assert!(validate_version("1.0.").is_err());
         assert!(validate_version("").is_err());
         assert!(validate_version("2026.11").is_ok());
     }
 
     #[test]
     fn http_is_only_allowed_for_loopback() {
-        assert!(
-            ensure_allowed_url(&Url::parse("https://updates.example.com/manifest.json").unwrap())
-                .is_ok()
-        );
+        assert!(ensure_allowed_url(
+            &Url::parse(
+                "https://github.com/reedsha/tafseer-clipper/releases/latest/download/accel-manifest.json"
+            )
+            .unwrap()
+        )
+        .is_ok());
+        assert!(ensure_allowed_url(
+            &Url::parse("https://release-assets.githubusercontent.com/pack/file.dll").unwrap()
+        )
+        .is_ok());
+        assert!(ensure_allowed_url(&Url::parse("https://updates.example.com/manifest.json").unwrap()).is_err());
         assert!(ensure_allowed_url(&Url::parse("http://127.0.0.1:8080/manifest.json").unwrap()).is_ok());
         assert!(ensure_allowed_url(&Url::parse("http://localhost:8080/manifest.json").unwrap()).is_ok());
         assert!(ensure_allowed_url(&Url::parse("http://example.com/manifest.json").unwrap()).is_err());
@@ -920,7 +1026,13 @@ mod tests {
         let status = marker_status(&root.path);
         assert!(status.installed);
         assert_eq!(status.version.as_deref(), Some("2026.11"));
-        assert_eq!(status.dir.as_deref(), Some(marker.dir.as_str()));
+        let expected_dir = crate::strip_windows_verbatim(
+            std::fs::canonicalize(&pack_dir).expect("canonicalize pack dir"),
+        );
+        assert_eq!(
+            status.dir.as_deref(),
+            Some(expected_dir.to_string_lossy().as_ref())
+        );
         assert_eq!(status.size_bytes, 1_234);
 
         let reread = read_marker(&root.path).expect("read marker");

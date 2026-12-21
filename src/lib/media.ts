@@ -66,6 +66,43 @@ export function hasLectureExtension(fileName: string): boolean {
   return (LECTURE_EXTENSIONS as readonly string[]).includes(extension);
 }
 
+const ALLOWED_MEDIA_EXTS = new Set([
+  "mp4",
+  "mov",
+  "mkv",
+  "webm",
+  "avi",
+  "m4v",
+  "mp3",
+  "wav",
+  "m4a",
+  "flac",
+  "aac",
+  "ogg",
+  "png",
+  "jpg",
+  "jpeg",
+  "webp",
+  "gif",
+]);
+const allowedMediaPaths = new Set<string>();
+
+/** Ask the desktop shell to grant asset-protocol access for a single media file. */
+export async function allowMediaPath(path: string | null | undefined): Promise<void> {
+  if (!path || !isTauriRuntime() || /^(https?:|data:|blob:)/i.test(path)) return;
+  const dot = path.lastIndexOf(".");
+  if (dot === -1) return;
+  const ext = path.slice(dot + 1).toLowerCase();
+  if (!ALLOWED_MEDIA_EXTS.has(ext)) return;
+  if (allowedMediaPaths.has(path)) return;
+  allowedMediaPaths.add(path);
+  try {
+    await invoke("allow_media_path", { path });
+  } catch {
+    allowedMediaPaths.delete(path);
+  }
+}
+
 /** Absolute-path URL for a local media file, when running inside Tauri. */
 export function toMediaSrc(path: string | null | undefined): string | null {
   if (!path) return null;
@@ -73,6 +110,7 @@ export function toMediaSrc(path: string | null | undefined): string | null {
   // URL as-is so previews keep working if a future transport serves media.
   if (/^(https?:|data:|blob:)/i.test(path)) return path;
   if (!isTauriRuntime()) return null;
+  void allowMediaPath(path);
   try {
     return convertFileSrc(path);
   } catch {
@@ -226,6 +264,7 @@ export async function openLectureFile(): Promise<LecturePick> {
       if (!path) {
         return { path: null, name: null, file: null, cancelled: true };
       }
+      await allowMediaPath(path);
       return {
         path,
         name: path.split(/[\\/]/).pop() ?? path,
@@ -276,29 +315,35 @@ export async function openDirectory(
 }
 
 /**
- * Open a file or folder in the OS default app / Explorer. Returns `false` when
- * the shell opener is unavailable so callers can fall back to copying the path.
+ * Open an existing folder in the OS file manager. Returns `false` when the
+ * shell opener is unavailable so callers can fall back to copying the path.
  */
 export async function openPathInShell(path: string): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   try {
-    const { openPath } = await import("@tauri-apps/plugin-opener");
-    await openPath(path);
+    await invoke("open_directory_in_shell", { path });
     return true;
   } catch {
     return false;
   }
 }
 
-/** Open a documentation or download link in the user's browser. */
+/** Open an HTTPS documentation or download link in the user's browser. */
 export async function openExternalUrl(url: string): Promise<boolean> {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") return false;
   try {
     if (!isTauriRuntime()) {
-      window.open(url, "_blank", "noopener,noreferrer");
+      window.open(parsed.toString(), "_blank", "noopener,noreferrer");
       return true;
     }
     const { openUrl } = await import("@tauri-apps/plugin-opener");
-    await openUrl(url);
+    await openUrl(parsed.toString());
     return true;
   } catch {
     return false;
@@ -334,7 +379,9 @@ export function subscribeNativeDrops(handlers: NativeDropHandlers): () => void {
       }
       if (payload.type === "drop") {
         handlers.onLeave?.();
-        handlers.onDrop(payload.paths);
+        void Promise.all(payload.paths.map((p) => allowMediaPath(p))).then(() => {
+          if (!cancelled) handlers.onDrop(payload.paths);
+        });
       }
     })
     .then((stop) => {
@@ -442,6 +489,7 @@ export async function openInsertMediaFiles(): Promise<InsertMediaPick[]> {
         const kind = classifyInsertFile(path);
         if (kind) picks.push({ path, name: fileNameFromPath(path), kind });
       }
+      await Promise.all(picks.map((pick) => allowMediaPath(pick.path)));
       return picks;
     } catch {
       return [];

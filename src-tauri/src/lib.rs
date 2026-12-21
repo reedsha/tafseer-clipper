@@ -22,6 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_fs::FsExt;
+use tauri_plugin_opener::OpenerExt;
 
 use sidecar::sidecar_paths;
 
@@ -48,7 +49,25 @@ pub(crate) fn local_app_data_dir(app: &tauri::AppHandle) -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|| app.path().local_data_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."))
+        .unwrap_or_else(|| std::env::temp_dir().join("tafseer-clipper"))
+}
+
+/// Remove Windows extended-length verbatim path prefixes (`\\?\`, `\\?\UNC\`)
+/// returned by `std::fs::canonicalize` so OS shell/Python consumers receive
+/// standard paths.
+pub(crate) fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = path.to_str() {
+            if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    path
 }
 
 /// Terminate the sidecar once, if it is still running. Idempotent.
@@ -84,7 +103,9 @@ fn pending_counts(app: &tauri::AppHandle) -> (usize, usize) {
 /// immediately.
 fn request_quit(app: &tauri::AppHandle) {
     let (jobs, saves) = pending_counts(app);
-    show_main_window(app);
+    if jobs > 0 {
+        show_main_window(app);
+    }
     if jobs > 0 || saves > 0 {
         if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
             let _ = window.emit("app://close-requested", jobs);
@@ -95,16 +116,166 @@ fn request_quit(app: &tauri::AppHandle) {
     }
 }
 
-/// Grant filesystem scope for a user-selected project folder on any drive.
+const MAX_LEGACY_TAFSEER_FILES: usize = 256;
+const MAX_LEGACY_TAFSEER_BYTES: u64 = 50 * 1024 * 1024;
+
+const ALLOWED_MEDIA_EXTENSIONS: &[&str] = &[
+    "mp4", "mov", "mkv", "webm", "avi", "m4v", "mp3", "wav", "m4a", "flac", "aac", "ogg", "png",
+    "jpg", "jpeg", "webp", "gif",
+];
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyFolderEntry {
+    name: String,
+    path: String,
+    text: String,
+}
+
+/// Read top-level non-symlink `.tafseer` files from a legacy project folder
+/// without expanding the webview's filesystem scope or creating directories.
 #[tauri::command]
-fn grant_project_folder_scope(app: tauri::AppHandle, folder_path: String) -> Result<(), String> {
-    let path = PathBuf::from(&folder_path);
-    if !path.exists() {
-        std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+async fn read_legacy_tafseer_folder(folder_path: String) -> Result<Vec<LegacyFolderEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = PathBuf::from(&folder_path);
+        if !dir.is_absolute() {
+            return Err("Legacy project folder path must be absolute.".to_string());
+        }
+        let meta = std::fs::symlink_metadata(&dir)
+            .map_err(|e| format!("Could not inspect {}: {e}", dir.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("Legacy project folder must be an existing directory.".to_string());
+        }
+        let read_dir = std::fs::read_dir(&dir)
+            .map_err(|e| format!("Could not read {}: {e}", dir.display()))?;
+        let mut results = Vec::new();
+        for entry in read_dir {
+            if results.len() >= MAX_LEGACY_TAFSEER_FILES {
+                break;
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let path = entry.path();
+            let ext_ok = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("tafseer"));
+            if !ext_ok {
+                continue;
+            }
+            let Ok(file_meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+                continue;
+            }
+            if file_meta.len() > MAX_LEGACY_TAFSEER_BYTES {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            results.push(LegacyFolderEntry {
+                name,
+                path: path.to_string_lossy().into_owned(),
+                text,
+            });
+        }
+        Ok(results)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Grant asset-protocol read access to a single existing non-symlink media file.
+#[tauri::command]
+fn allow_media_path(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    if !target.is_absolute() {
+        return Err("Media path must be absolute.".to_string());
     }
-    let scope = app.fs_scope();
-    scope.allow_directory(&path, true).map_err(|e| e.to_string())?;
-    Ok(())
+    let meta = std::fs::symlink_metadata(&target)
+        .map_err(|e| format!("Could not inspect media file: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("Media path must be a regular file.".to_string());
+    }
+    let ext_ok = target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ALLOWED_MEDIA_EXTENSIONS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        });
+    if !ext_ok {
+        return Err("Unsupported media file extension.".to_string());
+    }
+    let canonical = std::fs::canonicalize(&target)
+        .map_err(|e| format!("Could not resolve media file: {e}"))?;
+    app.asset_protocol_scope()
+        .allow_file(&canonical)
+        .map_err(|e| e.to_string())
+}
+
+/// Open an existing directory in the OS file manager (directories only).
+#[tauri::command]
+fn open_directory_in_shell(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    if !target.is_absolute() {
+        return Err("Directory path must be absolute.".to_string());
+    }
+    let canonical = std::fs::canonicalize(&target)
+        .map_err(|e| format!("Could not resolve directory: {e}"))?;
+    if !canonical.is_dir() {
+        return Err("Only existing directories can be opened.".to_string());
+    }
+    app.opener()
+        .open_path(
+            strip_windows_verbatim(canonical)
+                .to_string_lossy()
+                .into_owned(),
+            None::<String>,
+        )
+        .map_err(|e| e.to_string())
+}
+
+/// Delete a single imported `.ttf`/`.otf` file inside the app's fonts directory.
+#[tauri::command]
+async fn delete_imported_font(app: tauri::AppHandle, file_path: String) -> Result<(), String> {
+    let fonts_dir = sidecar_paths(&app).fonts_dir;
+    tauri::async_runtime::spawn_blocking(move || {
+        let canon_fonts = std::fs::canonicalize(&fonts_dir)
+            .map_err(|e| format!("Fonts directory is unavailable: {e}"))?;
+        let target = PathBuf::from(&file_path);
+        let meta = std::fs::symlink_metadata(&target)
+            .map_err(|e| format!("Font file is unavailable: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("Font path must be a regular file.".to_string());
+        }
+        let canon_file = std::fs::canonicalize(&target)
+            .map_err(|e| format!("Could not resolve font file: {e}"))?;
+        if !canon_file.starts_with(&canon_fonts) {
+            return Err("Refusing to delete a file outside the fonts directory.".to_string());
+        }
+        let ext_ok = canon_file
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                session_bundle::ALLOWED_FONT_EXTENSIONS
+                    .iter()
+                    .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+            });
+        if !ext_ok {
+            return Err("Only .ttf and .otf font files can be deleted.".to_string());
+        }
+        std::fs::remove_file(&canon_file).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn nearest_canonical_ancestor(path: &Path) -> Option<PathBuf> {
@@ -142,8 +313,25 @@ fn validate_atomic_project_path(app: &tauri::AppHandle, path: &Path) -> Result<(
     if !path.is_absolute() {
         return Err("Project file path must be absolute".to_string());
     }
-    if path.components().any(|component| matches!(component, Component::ParentDir)) {
-        return Err("Parent directory traversal is not permitted in project paths".to_string());
+    for component in path.components() {
+        match component {
+            Component::ParentDir | Component::CurDir => {
+                return Err(
+                    "Relative path traversal is not permitted in project paths".to_string()
+                );
+            }
+            Component::Normal(part) => {
+                if part.to_string_lossy().contains(':') {
+                    return Err("Colons are not permitted in project paths".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("Symlinks are not permitted as atomic project targets".to_string());
+        }
     }
     let ext_ok = path
         .extension()
@@ -157,6 +345,47 @@ fn validate_atomic_project_path(app: &tauri::AppHandle, path: &Path) -> Result<(
     }
     Err(format!(
         "Access denied: {} is outside the allowed project scope",
+        path.display()
+    ))
+}
+
+fn validate_bundle_target_path(app: &tauri::AppHandle, path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("Bundle output path must be absolute".to_string());
+    }
+    for component in path.components() {
+        match component {
+            Component::ParentDir | Component::CurDir => {
+                return Err(
+                    "Relative path traversal is not permitted in bundle paths".to_string()
+                );
+            }
+            Component::Normal(part) => {
+                if part.to_string_lossy().contains(':') {
+                    return Err("Colons are not permitted in bundle paths".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !file_name.ends_with(".tafseer.zip") {
+        return Err("Bundle output path must end in .tafseer.zip".to_string());
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("Symlinks are not permitted as bundle output targets".to_string());
+        }
+    }
+    if app.fs_scope().is_allowed(path) || is_under_allowed_base(app, path) {
+        return Ok(());
+    }
+    Err(format!(
+        "Access denied: {} is outside the allowed export scope",
         path.display()
     ))
 }
@@ -286,15 +515,23 @@ fn write_session_text_atomic(
 
 /// Renderer → shell: atomically write a session binary file (`peaks.bin`).
 #[tauri::command]
-fn write_session_bytes_atomic(
+async fn write_session_bytes_atomic(
     app: tauri::AppHandle,
     path: String,
     bytes: Vec<u8>,
 ) -> Result<(), String> {
     let root = session_projects_root(&app)?;
-    let target = PathBuf::from(&path);
-    session_store::validate_session_path(&root, &target, session_store::SESSION_BINARY_EXTENSIONS)?;
-    session_store::atomic_write(&target, &bytes, false)
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = PathBuf::from(&path);
+        session_store::validate_session_path(
+            &root,
+            &target,
+            session_store::SESSION_BINARY_EXTENSIONS,
+        )?;
+        session_store::atomic_write(&target, &bytes, false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The extension of an imported media file, or an error naming the problem.
@@ -350,65 +587,78 @@ fn asset_file_name(suggested: &str, extension: &str) -> String {
 /// Renderer → shell: import media bytes into the session's `assets` folder.
 /// Returns the path relative to the session folder (`assets/<name>`).
 #[tauri::command]
-fn import_session_asset(
+async fn import_session_asset(
     app: tauri::AppHandle,
     project_id: String,
     bytes: Vec<u8>,
     suggested_name: String,
 ) -> Result<String, String> {
-    if bytes.is_empty() {
-        return Err("The media file is empty".to_string());
-    }
-    if bytes.len() > MAX_CLIPBOARD_ASSET_BYTES {
-        return Err("The media file exceeds the 50 MB limit".to_string());
-    }
-    let extension = normalize_insert_asset_extension(
-        Path::new(&suggested_name)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or(""),
-    )?;
     let dir = session_assets_dir(&app, &project_id)?;
-    let file_name = asset_file_name(&suggested_name, extension);
-    session_store::atomic_write(&dir.join(&file_name), &bytes, false)?;
-    Ok(format!("assets/{file_name}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        if bytes.is_empty() {
+            return Err("The media file is empty".to_string());
+        }
+        if bytes.len() > MAX_CLIPBOARD_ASSET_BYTES {
+            return Err("The media file exceeds the 50 MB limit".to_string());
+        }
+        let extension = normalize_insert_asset_extension(
+            Path::new(&suggested_name)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or(""),
+        )?;
+        let file_name = asset_file_name(&suggested_name, extension);
+        session_store::atomic_write(&dir.join(&file_name), &bytes, false)?;
+        Ok(format!("assets/{file_name}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Renderer → shell: copy a media file from disk into the session's `assets`
 /// folder. Returns the path relative to the session folder.
 #[tauri::command]
-fn import_session_asset_file(
+async fn import_session_asset_file(
     app: tauri::AppHandle,
     project_id: String,
     source_path: String,
 ) -> Result<String, String> {
-    let source = PathBuf::from(&source_path);
-    let extension = normalize_insert_asset_extension(
-        source
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or(""),
-    )?;
-    let metadata = std::fs::metadata(&source).map_err(|error| error.to_string())?;
-    if !metadata.is_file() {
-        return Err("The selected media path is not a file".to_string());
-    }
-    if metadata.len() == 0 {
-        return Err("The media file is empty".to_string());
-    }
-    if metadata.len() > MAX_SESSION_ASSET_FILE_BYTES {
-        return Err("The media file exceeds the 500 MB limit".to_string());
-    }
     let dir = session_assets_dir(&app, &project_id)?;
-    let file_name = asset_file_name(
-        source
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("asset"),
-        extension,
-    );
-    session_store::atomic_copy_file(&source, &dir.join(&file_name))?;
-    Ok(format!("assets/{file_name}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = PathBuf::from(&source_path);
+        if !source.is_absolute() {
+            return Err("The selected media path must be absolute".to_string());
+        }
+        let extension = normalize_insert_asset_extension(
+            source
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or(""),
+        )?;
+        let symlink_meta =
+            std::fs::symlink_metadata(&source).map_err(|error| error.to_string())?;
+        if symlink_meta.file_type().is_symlink() || !symlink_meta.is_file() {
+            return Err("The selected media path is not a regular file".to_string());
+        }
+        let metadata = std::fs::metadata(&source).map_err(|error| error.to_string())?;
+        if metadata.len() == 0 {
+            return Err("The media file is empty".to_string());
+        }
+        if metadata.len() > MAX_SESSION_ASSET_FILE_BYTES {
+            return Err("The media file exceeds the 500 MB limit".to_string());
+        }
+        let file_name = asset_file_name(
+            source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("asset"),
+            extension,
+        );
+        session_store::atomic_copy_file(&source, &dir.join(&file_name))?;
+        Ok(format!("assets/{file_name}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The font files that travel with a session.
@@ -464,77 +714,106 @@ fn collect_font_files(
 /// styles reference, so the same subtitles render the same way on another
 /// machine.
 #[tauri::command]
-fn export_session_bundle(
+async fn export_session_bundle(
     app: tauri::AppHandle,
     session_id: String,
     target_path: String,
     session_name: String,
     font_paths: Vec<String>,
 ) -> Result<(), String> {
+    let target = PathBuf::from(&target_path);
+    validate_bundle_target_path(&app, &target)?;
     let root = session_projects_root(&app)?;
     let session_dir = validated_session_dir(&root, &session_id)?;
-    if !session_dir.is_dir() {
-        return Err("That session is no longer on disk.".to_string());
-    }
-    let gate = session_dir.join("session.tafseer");
-    if !gate.is_file() {
-        return Err("That session has no saved state to export.".to_string());
-    }
+    let fonts_dir = sidecar_paths(&app).fonts_dir;
+    tauri::async_runtime::spawn_blocking(move || {
+        if !session_dir.is_dir() {
+            return Err("That session is no longer on disk.".to_string());
+        }
+        let canon_session_dir = std::fs::canonicalize(&session_dir)
+            .map_err(|e| format!("Could not resolve session directory: {e}"))?;
+        let gate = canon_session_dir.join("session.tafseer");
+        if !gate.is_file() {
+            return Err("That session has no saved state to export.".to_string());
+        }
 
-    let mut files = vec![session_bundle::BundleFile {
-        source: gate,
-        name: "session.tafseer".to_string(),
-    }];
-    for entry in ["transcript.json", "peaks.bin"] {
-        let path = session_dir.join(entry);
-        if path.is_file() {
+        let mut files = Vec::new();
+        for entry in ["session.tafseer", "transcript.json", "peaks.bin"] {
+            let path = canon_session_dir.join(entry);
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let Ok(canon_file) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canon_file.starts_with(&canon_session_dir) {
+                continue;
+            }
             files.push(session_bundle::BundleFile {
-                source: path,
+                source: canon_file,
                 name: entry.to_string(),
             });
         }
-    }
-    // The session's own media travels with it.
-    let assets = session_dir.join("assets");
-    if assets.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(&assets) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
+        if !files.iter().any(|file| file.name == "session.tafseer") {
+            return Err("That session has no saved state to export.".to_string());
+        }
+        // The session's own media travels with it.
+        let assets = canon_session_dir.join("assets");
+        if let Ok(assets_meta) = std::fs::symlink_metadata(&assets) {
+            if !assets_meta.file_type().is_symlink() && assets_meta.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&assets) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink() || !meta.is_file() {
+                            continue;
+                        }
+                        let Ok(canon_file) = std::fs::canonicalize(&path) else {
+                            continue;
+                        };
+                        if !canon_file.starts_with(&canon_session_dir) {
+                            continue;
+                        }
+                        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        let ext_ok = path
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| {
+                                session_bundle::INSERT_ASSET_EXTENSIONS
+                                    .iter()
+                                    .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+                            });
+                        if file_name.starts_with('.') || !ext_ok {
+                            continue;
+                        }
+                        files.push(session_bundle::BundleFile {
+                            source: canon_file,
+                            name: format!("assets/{file_name}"),
+                        });
+                    }
                 }
-                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                let ext_ok = path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        session_bundle::INSERT_ASSET_EXTENSIONS
-                            .iter()
-                            .any(|allowed| ext.eq_ignore_ascii_case(allowed))
-                    });
-                if file_name.starts_with('.') || !ext_ok {
-                    continue;
-                }
-                files.push(session_bundle::BundleFile {
-                    source: path.clone(),
-                    name: format!("assets/{file_name}"),
-                });
             }
         }
-    }
 
-    let fonts_dir = sidecar_paths(&app).fonts_dir;
-    let fonts = collect_font_files(&font_paths, &fonts_dir);
-    let manifest = session_bundle::BundleManifest {
-        app: "Tafseer Clipper".to_string(),
-        schema_version: 2,
-        session_id: session_id.clone(),
-        name: session_name,
-        fonts: fonts.iter().map(|font| font.name.clone()).collect(),
-    };
-    session_bundle::write_bundle(&PathBuf::from(&target_path), &manifest, &files, &fonts)
+        let fonts = collect_font_files(&font_paths, &fonts_dir);
+        let manifest = session_bundle::BundleManifest {
+            app: "Tafseer Clipper".to_string(),
+            schema_version: 2,
+            session_id: session_id.clone(),
+            name: session_name,
+            fonts: fonts.iter().map(|font| font.name.clone()).collect(),
+        };
+        session_bundle::write_bundle(&target, &manifest, &files, &fonts)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// What an imported bundle brought in.
@@ -556,39 +835,61 @@ struct ImportedBundle {
 /// The bundle's session id is replaced with a fresh one, so importing the
 /// same bundle twice does not overwrite the first import.
 #[tauri::command]
-fn import_session_bundle(
+async fn import_session_bundle(
     app: tauri::AppHandle,
     source_path: String,
 ) -> Result<ImportedBundle, String> {
-    let mut bundle = session_bundle::read_bundle(&PathBuf::from(&source_path))?;
     let root = session_projects_root(&app)?;
-    let session_id = uuid_v4();
-    session_bundle::rewrite_gate_session_id(&mut bundle, &session_id)?;
-    let session_dir = root.join(&session_id);
-    session_bundle::write_into_session(&bundle, &session_dir)?;
-
-    // The fonts are installed into the app's font directory, so the imported
-    // session renders with the same faces. Their paths are returned so the
-    // renderer can register them with the engine.
     let fonts_dir = sidecar_paths(&app).fonts_dir;
-    let font_names = match session_bundle::write_fonts(&bundle, &fonts_dir) {
-        Ok(names) => names,
-        Err(error) => {
-            let _ = std::fs::remove_dir_all(&session_dir);
-            return Err(error);
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = PathBuf::from(&source_path);
+        if !source.is_absolute() {
+            return Err("Bundle path must be absolute.".to_string());
         }
-    };
-    let fonts: Vec<String> = font_names
-        .iter()
-        .map(|name| fonts_dir.join(name).to_string_lossy().to_string())
-        .collect();
+        let lower_name = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !lower_name.ends_with(".tafseer.zip") {
+            return Err("Only .tafseer.zip session bundles can be imported.".to_string());
+        }
+        let meta = std::fs::symlink_metadata(&source)
+            .map_err(|error| format!("Could not inspect bundle: {error}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("Bundle path must be a regular file.".to_string());
+        }
 
-    Ok(ImportedBundle {
-        session_id,
-        name: bundle.manifest.name,
-        fonts,
-        files: bundle.files.iter().map(|(name, _)| name.clone()).collect(),
+        let mut bundle = session_bundle::read_bundle(&source)?;
+        let session_id = uuid_v4();
+        session_bundle::rewrite_gate_session_id(&mut bundle, &session_id)?;
+        let session_dir = root.join(&session_id);
+        session_bundle::write_into_session(&bundle, &session_dir)?;
+
+        // The fonts are installed into the app's font directory, so the imported
+        // session renders with the same faces. Their paths are returned so the
+        // renderer can register them with the engine.
+        let font_names = match session_bundle::write_fonts(&bundle, &fonts_dir) {
+            Ok(names) => names,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&session_dir);
+                return Err(error);
+            }
+        };
+        let fonts: Vec<String> = font_names
+            .iter()
+            .map(|name| fonts_dir.join(name).to_string_lossy().to_string())
+            .collect();
+
+        Ok(ImportedBundle {
+            session_id,
+            name: bundle.manifest.name.clone(),
+            fonts,
+            files: bundle.files.iter().map(|(name, _)| name.clone()).collect(),
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// A fresh session id (RFC 4122 version 4 shape).
@@ -701,7 +1002,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             acceleration::acceleration_status,
             acceleration::download_acceleration_pack,
-            grant_project_folder_scope,
+            read_legacy_tafseer_folder,
+            allow_media_path,
+            open_directory_in_shell,
+            delete_imported_font,
             write_project_file_atomic,
             write_session_text_atomic,
             write_session_bytes_atomic,
