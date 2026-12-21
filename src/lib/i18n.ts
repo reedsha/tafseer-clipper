@@ -858,6 +858,49 @@ const TH_BY_EN: Record<string, string> = {
   "Select all clips for rendering": "เลือกคลิปทั้งหมดสำหรับเรนเดอร์",
   "Select at least one clip in the queue to render.":
     "เลือกอย่างน้อยหนึ่งคลิปในคิวเพื่อเรนเดอร์",
+
+  // Wave 5 additions & updated copy
+  "Hardware encoding when available": "ใช้การเข้ารหัสฮาร์ดแวร์เมื่อพร้อมใช้งาน",
+  "Hardware encoding: CPU only on this computer": "การเข้ารหัสฮาร์ดแวร์: ใช้ CPU เท่านั้นในเครื่องนี้",
+  "Analysis model": "โมเดลวิเคราะห์",
+  "Recitation & sentence breaks": "บทอ่านและจุดตัดประโยค",
+  "Classifies each transcript segment, so the lecture is grouped before you reach Find Clips.":
+    "จัดกลุ่มแต่ละช่วงของข้อความถอดเสียงก่อนเข้าสู่หน้าค้นหาคลิป",
+  "Auto-save": "บันทึกอัตโนมัติ",
+  "Auto-save and the temporary disk cache.": "การบันทึกอัตโนมัติและแคชชั่วคราวในดิสก์",
+  "Every lecture is saved automatically after each edit, so you can resume at Step 2, 3 or 4.":
+    "ทุกบทบรรยายจะบันทึกอัตโนมัติหลังแก้ไขแต่ละครั้ง เพื่อกลับมาทำต่อได้ที่ขั้นตอนที่ 2, 3 หรือ 4",
+  "Session folder": "โฟลเดอร์เซสชัน",
+  "Managed by the app. Deleting a lecture keeps it recoverable for 30 days.":
+    "จัดการโดยแอป การลบบทบรรยายยังกู้คืนได้ภายใน 30 วัน",
+  "Include API keys in backup": "รวมคีย์ API ในไฟล์สำรอง",
+  "API keys are left blank in exported backups by default.":
+    "โดยค่าเริ่มต้น คีย์ API จะถูกเว้นว่างในไฟล์สำรองที่ส่งออก",
+  "Export or import glossaries, prompts and style presets (optionally including API keys). Font files themselves are not included — only the list of imported faces.":
+    "ส่งออกหรือนำเข้าอภิธานศัพท์ พรอมป์ และพรีเซ็ตสไตล์ (เลือกได้ว่าจะรวมคีย์ API หรือไม่) ไม่รวมไฟล์ฟอนต์ — รวมเฉพาะรายชื่อฟอนต์ที่นำเข้า",
+  "Leave the model empty to use the standard built-in path.":
+    "เว้นช่องโมเดลว่างไว้เพื่อใช้การทำงานมาตรฐานที่มีอยู่แล้ว",
+  "No new clips found": "ไม่พบคลิปใหม่",
+  "Font removed": "ลบฟอนต์แล้ว",
+  "Replacement removed": "ลบคำแทนที่แล้ว",
+  "Same step": "ขั้นเท่ากัน",
+  "Another session is currently rendering. Wait for it to finish or cancel it from Running tasks.":
+    "มีเซสชันอื่นกำลังเรนเดอร์อยู่ รอให้เสร็จหรือยกเลิกจากรายการงานที่กำลังทำงาน",
+  "Save session (.tafseer)": "บันทึกเซสชัน (.tafseer)",
+  "Open session (.tafseer)": "เปิดเซสชัน (.tafseer)",
+  "Check that everything is running": "ตรวจว่าทุกอย่างทำงานปกติ",
+  "Unload from GPU memory after transcription": "คืนหน่วยความจำ GPU หลังถอดเสียง",
+  "Show recent AI activity": "แสดงกิจกรรม AI ล่าสุด",
+  "Show sessions sidebar": "แสดงแถบเซสชัน",
+  "Hide sessions sidebar": "ซ่อนแถบเซสชัน",
+  "Switch to": "สลับเป็น",
+  "Export .SRT": "ส่งออก .SRT",
+  "Editor toggles": "ตัวเลือกตัวแก้ไข",
+  "App status": "สถานะแอป",
+  Project: "โปรเจกต์",
+  configuration: "การตั้งค่า",
+  on: "เปิด",
+  off: "ปิด",
 };
 
 let activeLocale: Locale = useSettingsStore.getState().uiLanguage;

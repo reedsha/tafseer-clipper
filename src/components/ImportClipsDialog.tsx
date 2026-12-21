@@ -28,6 +28,7 @@ import {
   type ImportPreview,
   type ImportRow,
 } from "@/lib/importClips";
+import { resolveSessionConfig } from "@/lib/projectConfig";
 import type { ProjectClip } from "@/lib/projectTypes";
 import { useProjectStore } from "@/store/projectStore";
 import { useSettingsStore } from "@/store/settingsStore";
@@ -39,7 +40,7 @@ export interface ImportClipsDialogProps {
 
 function droppedLabel(item: ImportPreview["dropped"][number]): string {
   const parts: string[] = [];
-  if (item.title) parts.push(`“${L(item.title)}”`);
+  if (item.title) parts.push(`“${item.title}”`);
   parts.push(L(item.reason));
   if (item.start !== undefined && item.end !== undefined) {
     parts.push(`${formatClock(item.start)}–${formatClock(item.end)}`);
@@ -51,7 +52,6 @@ export function ImportClipsDialog({ open, onOpenChange }: ImportClipsDialogProps
   const { t } = useI18n();
   const project = useProjectStore((state) => state.project);
   const addClips = useProjectStore((state) => state.addClips);
-  const editor = useSettingsStore((state) => state.editor);
 
   const approvedRanges = useMemo<TimeRange[]>(
     () =>
@@ -94,6 +94,7 @@ export function ImportClipsDialog({ open, onOpenChange }: ImportClipsDialogProps
 
   function handleImport() {
     if (!project || !preview || preview.rows.length === 0) return;
+    const config = resolveSessionConfig(project, useSettingsStore.getState());
     const clips = preview.rows
       .map((row, index) =>
         proposalToClip(
@@ -105,8 +106,8 @@ export function ImportClipsDialog({ open, onOpenChange }: ImportClipsDialogProps
           },
           index,
           project.duration,
-          editor.cutBufferSeconds,
-          editor.autoPad,
+          config.cutBufferSeconds,
+          config.autoPad,
         ),
       )
       .filter((clip): clip is ProjectClip => clip !== null);
@@ -171,7 +172,7 @@ export function ImportClipsDialog({ open, onOpenChange }: ImportClipsDialogProps
                   >
                     <div className="min-w-0">
                       <p className="truncate text-xs font-medium text-foreground">
-                        {L(row.title)}
+                        {row.title}
                       </p>
                       <p className="text-[10px] text-muted-foreground">
                         {formatClock(row.start)} – {formatClock(row.end)} ·{" "}

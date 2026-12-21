@@ -43,6 +43,7 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import {
   Select,
@@ -51,6 +52,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { GpuAccelerationPanel, GpuStatusLine } from "@/components/GpuAcceleration";
 import { FitBadge } from "@/components/FitBadge";
 import {
@@ -127,8 +129,30 @@ export function SettingsScreen() {
   const settingsSection = useUiStore((state) => state.settingsSection);
   const openSettings = useUiStore((state) => state.openSettings);
 
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (
+        document.querySelector(
+          '[data-slot="alert-dialog-content"][data-state="open"], [data-slot="dialog-content"][data-state="open"], [data-vaul-drawer][data-state="open"], [data-slot="popover-content"][data-state="open"], [data-slot="select-content"][data-state="open"]',
+        )
+      ) {
+        return;
+      }
+      event.preventDefault();
+      setSettingsOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [setSettingsOpen]);
+
   return (
-    <div className="fixed inset-x-0 bottom-0 top-[var(--titlebar-height)] z-40 flex bg-background">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={L("Settings")}
+      className="fixed inset-x-0 bottom-0 top-[var(--titlebar-height)] z-40 flex bg-background"
+    >
       <aside className="flex w-60 shrink-0 flex-col gap-1 overflow-y-auto border-r border-border px-3 py-4">
         <Button
           variant="ghost"
@@ -290,7 +314,7 @@ function ConnectionSection() {
             />
           </form>
         </Field>
-        {providerGap ? (
+        {analysisMode === "cloud" && providerGap ? (
           <p className="text-[11px] leading-relaxed text-status-warning">
             Not set up yet: add {providerGap}.
           </p>
@@ -311,7 +335,7 @@ function ConnectionSection() {
             {L("Test connection")}
           </Button>
           <span className="text-[11px] text-muted-foreground">
-            {L("Checks the address and key, then lists available models. No tokens used.")}
+            {L("Checks the address and key, then lists available models. No tokens used.")}{" "}
             {L("Speech-to-text is checked when you transcribe.")}
           </span>
         </div>
@@ -361,6 +385,11 @@ function ConnectionSection() {
             autoComplete="off"
           />
         </Field>
+        {analysisMode === "local" && providerGap ? (
+          <p className="text-[11px] leading-relaxed text-status-warning">
+            Not set up yet: add {providerGap}.
+          </p>
+        ) : null}
 
         {!ollamaDetected ? (
           <div className="space-y-2 rounded-md border border-border bg-card/40 px-3 py-2.5">
@@ -398,20 +427,23 @@ function ConnectionSection() {
 /* Fast judgments                                                             */
 /* -------------------------------------------------------------------------- */
 
-const DECISION_SLOTS: {
+function getDecisionSlots(): {
   id: DecisionSlotId;
   title: string;
   hint: string;
   description: string;
-}[] = [
-  {
-    id: "analysis",
-    title: "Recitation & sentence breaks",
-    hint: L("Step 1 · finds spoken Arabic and where sentences end"),
-    description:
-      "Classifies each transcript segment, so the lecture is grouped before you reach Find Clips.",
-  },
-];
+}[] {
+  return [
+    {
+      id: "analysis",
+      title: L("Recitation & sentence breaks"),
+      hint: L("Step 1 · finds spoken Arabic and where sentences end"),
+      description: L(
+        "Classifies each transcript segment, so the lecture is grouped before you reach Find Clips.",
+      ),
+    },
+  ];
+}
 
 type ProbeState = { status: "idle" | "running" | "ok" | "failed"; detail: string };
 
@@ -423,6 +455,28 @@ export function JudgmentsSection() {
   const [probes, setProbes] = useState<Record<DecisionSlotId, ProbeState>>({
     analysis: { status: "idle", detail: "" },
   });
+  const ignoreFormatProbeResetRef = useRef(false);
+
+  const analysisSlot = decisionSlots.analysis;
+  useEffect(() => {
+    if (ignoreFormatProbeResetRef.current) {
+      ignoreFormatProbeResetRef.current = false;
+      return;
+    }
+    setProbes((current) =>
+      current.analysis.status === "idle" && !current.analysis.detail
+        ? current
+        : { ...current, analysis: { status: "idle", detail: "" } },
+    );
+  }, [
+    analysisSlot.mode,
+    analysisSlot.model,
+    analysisSlot.format,
+    analysisSlot.endpointUrl,
+    cloud.baseUrl,
+    cloud.apiKey,
+    ollama.baseUrl,
+  ]);
 
   const setProbe = (id: DecisionSlotId, next: ProbeState) =>
     setProbes((current) => ({ ...current, [id]: next }));
@@ -466,6 +520,7 @@ export function JudgmentsSection() {
         // Auto means "measure once and remember": the next run uses the saved
         // result instead of probing again.
         if (detected && config.format === "auto") {
+          ignoreFormatProbeResetRef.current = true;
           updateDecisionSlot(slot, { format: detected });
         }
         const via =
@@ -493,7 +548,7 @@ export function JudgmentsSection() {
       description="A fast model that finds spoken Arabic and sentence boundaries during transcription. If no model is set or the service is unreachable, transcription falls back to the standard path."
     >
       <div className="space-y-3">
-        {DECISION_SLOTS.map((slot) => {
+        {getDecisionSlots().map((slot) => {
           const config = decisionSlots[slot.id];
           const probe = probes[slot.id];
           const needsModel = !config.model.trim();
@@ -642,7 +697,7 @@ export function JudgmentsSection() {
       </div>
 
       <p className="text-[11px] leading-relaxed text-muted-foreground">
-        {L("Leaving a switch off keeps today's behavior exactly: the step uses its regular model, or its built-in rules.")}
+        {L("Leave the model empty to use the standard built-in path.")}
       </p>
     </Section>
   );
@@ -747,8 +802,8 @@ function StorageSection() {
               Auto-save failed: {lastAutosaveError}
               <span className="mt-0.5 block text-muted-foreground">
                 The .tafseer snapshot could not be written to disk. The lecture is still
-                in this window, but it will not survive a restart — use Ctrl + K → Save
-                project to keep a copy.
+                in this window, but it will not survive a restart — use Ctrl + K → Export session
+                bundle to keep a copy.
               </span>
             </span>
           </div>
@@ -850,7 +905,7 @@ function EngineSection() {
             <div className="flex items-center gap-2">
               <SidecarStatusDot status={sidecar.status} />
               <span className="text-xs text-foreground/90">
-                {SIDECAR_STATUS_LABEL[sidecar.status]}
+                {L(SIDECAR_STATUS_LABEL[sidecar.status])}
                 {sidecar.status === "online" && health
                   ? ` · v${appVersion ?? health.version}`
                   : ""}
@@ -1000,6 +1055,7 @@ function BackupSection() {
 
   const settingsInputRef = useRef<HTMLInputElement>(null);
   const [resetDialogOpen, setResetDialogOpen] = useState(false);
+  const [includeApiKeys, setIncludeApiKeys] = useState(false);
 
   function syncOpenProjectExportDefaults() {
     const { editor: next } = useSettingsStore.getState();
@@ -1042,9 +1098,11 @@ function BackupSection() {
   }
 
   function handleExportSettings() {
-    downloadJson(exportSettings(), settingsBackupFileName());
+    downloadJson(exportSettings({ includeApiKeys }), settingsBackupFileName());
     toast.success(L("Settings exported"), {
-      description: "Includes API keys in plain text — keep the file private.",
+      description: includeApiKeys
+        ? "Includes API keys in plain text — keep the file private."
+        : "API keys are omitted from this backup.",
     });
   }
 
@@ -1052,8 +1110,26 @@ function BackupSection() {
     <>
       <Section
         title={L("Portable settings backup")}
-        description={L("Export or import API keys, glossaries, prompts and style presets. Font files themselves are not included — only the list of imported faces.")}
+        description={L("Export or import glossaries, prompts and style presets (optionally including API keys). Font files themselves are not included — only the list of imported faces.")}
       >
+        <div className="flex items-center justify-between gap-4 rounded-md border border-border bg-card/40 px-3 py-2.5">
+          <div className="space-y-0.5">
+            <Label htmlFor="backup-include-keys" className="text-xs font-medium text-foreground/90">
+              {L("Include API keys in backup")}
+            </Label>
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              {includeApiKeys
+                ? L("The exported file contains API keys in plain text. Store it somewhere private and never share it.")
+                : L("API keys are left blank in exported backups by default.")}
+            </p>
+          </div>
+          <Switch
+            id="backup-include-keys"
+            checked={includeApiKeys}
+            onCheckedChange={setIncludeApiKeys}
+            aria-label={L("Include API keys in backup")}
+          />
+        </div>
         <div className="flex flex-wrap gap-2">
           <input
             ref={settingsInputRef}
@@ -1086,9 +1162,6 @@ function BackupSection() {
             {L("Reset defaults")}
           </Button>
         </div>
-        <p className="text-[11px] leading-relaxed text-muted-foreground">
-          {L("The exported file contains API keys in plain text. Store it somewhere private and never share it.")}
-        </p>
       </Section>
 
       <Dialog open={resetDialogOpen} onOpenChange={setResetDialogOpen}>
@@ -1128,9 +1201,11 @@ function BackupSection() {
 
 function UpdatesSection() {
   const updater = useUpdaterStatus();
+  const appVersion = useAppVersion();
   const desktopRuntime = isTauriRuntime();
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const updaterBusy = updater.phase === "checking" || updater.phase === "downloading";
+  const displayVersion = updater.currentVersion ?? appVersion;
 
   async function handleCheckForUpdates() {
     if (getUpdaterStatus().phase === "checking") return;
@@ -1198,8 +1273,8 @@ function UpdatesSection() {
           <div className="space-y-0.5">
             <p className="text-[11px] text-muted-foreground">{L("App version")}</p>
             <p className="text-xs tabular-nums text-foreground/90">
-              {updater.currentVersion
-                ? `v${updater.currentVersion}`
+              {displayVersion
+                ? `v${displayVersion}`
                 : desktopRuntime
                   ? L("Shown after an update check")
                   : L("Desktop app only")}
@@ -1273,7 +1348,7 @@ function ShortcutsSection() {
       <div className="space-y-1.5">
         {SHORTCUTS.map((shortcut) => (
           <div
-            key={shortcut.keys}
+            key={`${shortcut.keys}-${shortcut.where}`}
             className="flex items-center justify-between gap-4 rounded-md border border-border bg-card/30 px-2.5 py-1.5"
           >
             <div className="min-w-0 space-y-0.5">

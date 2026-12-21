@@ -813,7 +813,7 @@ test.describe("Step 3 undo/redo, continuous play, and reset", () => {
       schemaVersion: 1,
       id,
       name,
-      sourcePath: withSubtitles ? "https://media.example/lecture.mp4" : null,
+      sourcePath: withSubtitles ? "data:video/mp4;base64,AAAA" : null,
       sourceFileName: "step3-test.mp4",
       duration: 20,
       step: 3,

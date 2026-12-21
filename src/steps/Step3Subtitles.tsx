@@ -53,6 +53,11 @@ import { TimelineTracks } from "@/components/subtitles/TimelineTracks";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import {
   Dialog,
   DialogContent,
   DialogDescription,
@@ -83,7 +88,9 @@ import { formatClock } from "@/lib/format";
 import {
   cloneInserts,
   DEFAULT_INSERT_RECT,
+  INSERT_NEIGHBOUR_GAP,
   isFullFrameRect,
+  MIN_INSERT_SECONDS,
   resolveInsertPlacement,
 } from "@/lib/insertTiming";
 import {
@@ -329,6 +336,7 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
           aria-label={`Subtitle line ${index + 1}`}
           onClick={() => onSelectCue(cue)}
           onKeyDown={(event) => {
+            if (event.target !== event.currentTarget) return;
             if (event.key === "Enter" || event.key === " ") {
               event.preventDefault();
               onSelectCue(cue);
@@ -606,6 +614,11 @@ export function Step3Subtitles() {
     Map<string, { past: Step3HistorySnapshot[]; future: Step3HistorySnapshot[] }>
   >(new Map());
   const lastTextEditRef = useRef<{ key: string; at: number } | null>(null);
+  const playheadRef = useRef(0);
+  const playingRef = useRef(false);
+  const lastPlayheadUiRef = useRef(0);
+  const activeCueIdRef = useRef<string | null>(null);
+  const viewDirtyRef = useRef(false);
 
   const [historyRev, setHistoryRev] = useState(0);
   const [defaultLayout] = useState<Layout | undefined>(() =>
@@ -657,7 +670,14 @@ export function Step3Subtitles() {
   // the explicit Stop button (or starting a new run) cancels it.
   const verifyJob = useTaskJob("verify", project?.id ?? null, selectedClipId);
   const verifyAll = verifyJob?.status === "running" ? verifyJob.progress : null;
-  const cues = project?.subtitles[selectedClipId ?? ""] ?? [];
+  const cues = useMemo(
+    () => project?.subtitles[selectedClipId ?? ""] ?? [],
+    [project?.subtitles, selectedClipId],
+  );
+  const sortedCues = useMemo(
+    () => [...cues].sort((a, b) => a.start - b.start),
+    [cues],
+  );
   const inserts = useMemo(
     () => project?.inserts?.[selectedClipId ?? ""] ?? [],
     [project?.inserts, selectedClipId],
@@ -742,6 +762,16 @@ export function Step3Subtitles() {
     [],
   );
 
+  const commitPlayhead = useCallback((next: number) => {
+    playheadRef.current = next;
+    lastPlayheadUiRef.current = performance.now();
+    setPlayhead(next);
+  }, []);
+
+  useEffect(() => {
+    activeCueIdRef.current = activeCueId;
+  }, [activeCueId]);
+
   const applyHistorySnapshot = useCallback(
     (clipId: string, target: Step3HistorySnapshot) => {
       const clonedCues = cloneCues(target.cues);
@@ -757,10 +787,10 @@ export function Step3Subtitles() {
       setSelectedInsertId((prev) =>
         prev && clonedInserts.some((item) => item.id === prev) ? prev : null,
       );
-      setPlayhead((current) => clamp(current, 0, Math.max(0, clipDuration)));
+      commitPlayhead(clamp(playheadRef.current, 0, Math.max(0, clipDuration)));
       setHistoryRev((n) => n + 1);
     },
-    [clipDuration, setInserts, setSubtitles],
+    [clipDuration, commitPlayhead, setInserts, setSubtitles],
   );
 
   const handleUndo = useCallback(() => {
@@ -831,10 +861,9 @@ export function Step3Subtitles() {
         canSetEndToPlayhead: false,
       };
     }
-    const sorted = [...cues].sort((a, b) => a.start - b.start);
-    const idx = sorted.findIndex((item) => item.id === activeCue.id);
-    const prevCue = idx > 0 ? sorted[idx - 1] : null;
-    const nextCue = idx >= 0 && idx + 1 < sorted.length ? sorted[idx + 1] : null;
+    const idx = sortedCues.findIndex((item) => item.id === activeCue.id);
+    const prevCue = idx > 0 ? sortedCues[idx - 1] : null;
+    const nextCue = idx >= 0 && idx + 1 < sortedCues.length ? sortedCues[idx + 1] : null;
     const lowerBound = prevCue ? prevCue.end + NEIGHBOUR_GAP : 0;
     const upperBound = nextCue ? nextCue.start - NEIGHBOUR_GAP : clipDuration;
     return {
@@ -851,7 +880,7 @@ export function Step3Subtitles() {
         playhead <= upperBound + 0.001 &&
         activeCue.start + MIN_CUE_SECONDS - 0.001 <= upperBound,
     };
-  }, [activeCue, clipDuration, cues, playhead]);
+  }, [activeCue, clipDuration, playhead, sortedCues]);
   const arabicPassages = useMemo(
     () =>
       cues.filter(
@@ -1048,7 +1077,7 @@ export function Step3Subtitles() {
       setActiveCueId(rebuilt[0]?.id ?? null);
       monitorRef.current?.pause();
       monitorRef.current?.seekTo(selectedClip.start + (rebuilt[0]?.start ?? 0) + 0.05);
-      setPlayhead(rebuilt[0]?.start ?? 0);
+      commitPlayhead(rebuilt[0]?.start ?? 0);
       if (mode === "reset") {
         toast.success(L("Subtitles reset to default"), {
           description: `${rebuilt.length} line${rebuilt.length === 1 ? "" : "s"} restored from the transcript.`,
@@ -1061,6 +1090,7 @@ export function Step3Subtitles() {
     },
     [
       arabicMaxCharsPerLine,
+      commitPlayhead,
       maxCharsPerLine,
       maxLines,
       project?.transcript?.segments,
@@ -1140,16 +1170,19 @@ export function Step3Subtitles() {
     const saved = selectedClipId
       ? useProjectStore.getState().project?.view?.[selectedClipId]
       : undefined;
+    viewDirtyRef.current = false;
     setActiveCueId(saved?.activeCueId ?? null);
+    activeCueIdRef.current = saved?.activeCueId ?? null;
     setSelectedInsertId(null);
     setInsertPopoverOpen(false);
-    setPlayhead(saved?.playhead ?? 0);
+    commitPlayhead(saved?.playhead ?? 0);
+    playingRef.current = false;
     setPlaying(false);
     setRate(1);
     setRibbonZoom(1);
     monitorRef.current?.pause();
     monitorRef.current?.setPlaybackRate(1);
-  }, [selectedClipId]);
+  }, [commitPlayhead, selectedClipId]);
 
   /* Park the monitor on the saved playhead, or on the first line once the cue
      list for this clip is known. Editing text does not re-seek: the key is
@@ -1169,22 +1202,43 @@ export function Step3Subtitles() {
     monitorRef.current?.seekTo(
       selectedClip.start + initialPlayhead + (hasSaved ? 0 : 0.05),
     );
-    setPlayhead(initialPlayhead);
-  }, [selectedClip, cues]);
+    commitPlayhead(initialPlayhead);
+  }, [commitPlayhead, selectedClip, cues]);
 
   /* Remember where the editor was, so returning to the clip restores it. The
-     write is debounced: the playhead moves on every frame while playing, and
-     the session must not be written for each of them. */
+     write is debounced while playing and flushed immediately on clip switch or
+     unmount when the user actually moved the playhead or active line. */
   const setClipView = useProjectStore((state) => state.setClipView);
   const viewSaveRef = useRef<number | undefined>(undefined);
+  const projectIdForView = project?.id ?? null;
   useEffect(() => {
-    if (!selectedClipId) return;
+    if (!selectedClipId || !projectIdForView) return;
+    return () => {
+      window.clearTimeout(viewSaveRef.current);
+      if (viewDirtyRef.current && useProjectStore.getState().project?.id === projectIdForView) {
+        viewDirtyRef.current = false;
+        setClipView(selectedClipId, {
+          playhead: playheadRef.current,
+          activeCueId: activeCueIdRef.current,
+        });
+      }
+    };
+  }, [projectIdForView, selectedClipId, setClipView]);
+
+  useEffect(() => {
+    if (!selectedClipId || !projectIdForView || !viewDirtyRef.current) return;
     window.clearTimeout(viewSaveRef.current);
     viewSaveRef.current = window.setTimeout(() => {
-      setClipView(selectedClipId, { playhead, activeCueId });
+      if (viewDirtyRef.current && useProjectStore.getState().project?.id === projectIdForView) {
+        viewDirtyRef.current = false;
+        setClipView(selectedClipId, {
+          playhead: playheadRef.current,
+          activeCueId: activeCueIdRef.current,
+        });
+      }
     }, 1_500);
     return () => window.clearTimeout(viewSaveRef.current);
-  }, [playhead, activeCueId, selectedClipId, setClipView]);
+  }, [playhead, activeCueId, selectedClipId, projectIdForView, setClipView]);
 
   /* Keep the active clip chip in view in the queue. */
   useEffect(() => {
@@ -1288,15 +1342,37 @@ export function Step3Subtitles() {
 
   const handleMonitorTime = useCallback(
     (seconds: number) => {
-      setPlayhead(clamp(seconds - clipStart, 0, Math.max(0, clipDuration)));
+      const next = clamp(seconds - clipStart, 0, Math.max(0, clipDuration));
+      playheadRef.current = next;
+      viewDirtyRef.current = true;
+      const now = performance.now();
+      if (
+        !playingRef.current ||
+        now - lastPlayheadUiRef.current >= 50 ||
+        next <= 0.01 ||
+        next >= clipDuration - 0.01
+      ) {
+        lastPlayheadUiRef.current = now;
+        setPlayhead(next);
+      }
     },
     [clipDuration, clipStart],
   );
 
+  const handlePlayingChange = useCallback((nextPlaying: boolean) => {
+    playingRef.current = nextPlaying;
+    setPlaying(nextPlaying);
+    if (!nextPlaying) {
+      lastPlayheadUiRef.current = performance.now();
+      setPlayhead(playheadRef.current);
+    }
+  }, []);
+
   const playClipContinuous = useCallback(
     (fromSeconds?: number, restart = false) => {
       if (!selectedClip || clipDuration <= 0) return;
-      const base = fromSeconds ?? (playhead >= clipDuration - 0.05 ? 0 : playhead);
+      const currentPlayhead = playheadRef.current;
+      const base = fromSeconds ?? (currentPlayhead >= clipDuration - 0.05 ? 0 : currentPlayhead);
       const from = clamp(base, 0, Math.max(0, clipDuration));
       setOverlayMode("playhead");
       monitorRef.current?.playRange(
@@ -1305,7 +1381,7 @@ export function Step3Subtitles() {
         restart,
       );
     },
-    [clipDuration, playhead, selectedClip],
+    [clipDuration, selectedClip],
   );
 
   const playCue = useCallback(
@@ -1313,29 +1389,32 @@ export function Step3Subtitles() {
       setActiveCueId(cue.id);
       if (!selectedClip) return;
       if (continuousPlay) {
+        const currentPlayhead = playheadRef.current;
         const resumeInside =
           activeCue?.id === cue.id &&
-          playhead >= cue.start - 0.05 &&
-          playhead < cue.end - 0.05;
-        playClipContinuous(resumeInside ? playhead : cue.start, !resumeInside);
+          currentPlayhead >= cue.start - 0.05 &&
+          currentPlayhead < cue.end - 0.05;
+        playClipContinuous(resumeInside ? currentPlayhead : cue.start, !resumeInside);
         return;
       }
       setOverlayMode("cue");
       monitorRef.current?.playRange(selectedClip.start + cue.start, selectedClip.start + cue.end);
     },
-    [activeCue?.id, continuousPlay, playClipContinuous, playhead, selectedClip],
+    [activeCue?.id, continuousPlay, playClipContinuous, selectedClip],
   );
 
   const selectCue = useCallback(
     (cue: SubtitleCue) => {
+      viewDirtyRef.current = true;
+      activeCueIdRef.current = cue.id;
       setActiveCueId(cue.id);
       setOverlayMode("cue");
       if (!selectedClip) return;
       monitorRef.current?.pause();
       monitorRef.current?.seekTo(selectedClip.start + cue.start + 0.02);
-      setPlayhead(cue.start + 0.02);
+      commitPlayhead(cue.start + 0.02);
     },
-    [selectedClip],
+    [commitPlayhead, selectedClip],
   );
 
   const togglePlay = useCallback(() => {
@@ -1544,9 +1623,9 @@ export function Step3Subtitles() {
         selectedClipId,
         latest.map((cue) => (cue.id === cueId ? { ...cue, start, end, edited: true } : cue)),
       );
-      setPlayhead((current) => clamp(current, 0, Math.max(0, clipDuration)));
+      commitPlayhead(clamp(playheadRef.current, 0, Math.max(0, clipDuration)));
     },
-    [clipDuration, pushHistory, selectedClipId, setSubtitles],
+    [clipDuration, commitPlayhead, pushHistory, selectedClipId, setSubtitles],
   );
 
   const updateCuePair = useCallback(
@@ -1568,9 +1647,9 @@ export function Step3Subtitles() {
           return cue;
         }),
       );
-      setPlayhead((current) => clamp(current, 0, Math.max(0, clipDuration)));
+      commitPlayhead(clamp(playheadRef.current, 0, Math.max(0, clipDuration)));
     },
-    [clipDuration, pushHistory, selectedClipId, setSubtitles],
+    [clipDuration, commitPlayhead, pushHistory, selectedClipId, setSubtitles],
   );
 
   /* -------------------------- insert footage --------------------------- */
@@ -1616,16 +1695,18 @@ export function Step3Subtitles() {
       let anyTrimmed = false;
 
       for (const pick of picks) {
+        const revokeIfBlob = () => {
+          if (pick.path.startsWith("blob:")) URL.revokeObjectURL(pick.path);
+        };
         // The session owns its media: the file is copied into the session's
         // `assets/` folder and the project records a relative path, so the
         // session still works when it is moved to another machine.
         let ownedPath: string | null = null;
         try {
           ownedPath = await ownSessionAsset(projectNow.id, pick);
-          if (ownedPath && pick.path.startsWith("blob:")) {
-            URL.revokeObjectURL(pick.path);
-          }
+          if (ownedPath) revokeIfBlob();
         } catch (error) {
+          revokeIfBlob();
           toast.error("Could not store the media", {
             description: `${pick.name}: ${error instanceof Error ? error.message : String(error)}`,
           });
@@ -1642,6 +1723,7 @@ export function Step3Subtitles() {
           );
           meta = await probeInsertMedia(probePath ?? insertPath, pick.kind);
         } catch (error) {
+          if (!ownedPath) revokeIfBlob();
           toast.error("Could not load media", {
             description: `${pick.name}: ${error instanceof Error ? error.message : String(error)}`,
           });
@@ -1651,12 +1733,13 @@ export function Step3Subtitles() {
         const placement = resolveInsertPlacement({
           existing: working,
           clipDuration,
-          playhead,
+          playhead: playheadRef.current,
           kind: pick.kind,
           sourceDuration: meta.duration,
         });
 
         if (!placement.ok) {
+          if (!ownedPath) revokeIfBlob();
           if (placement.reason === "too-long") {
             toast.error("Video is too long for this clip", {
               description: `${pick.name} is ${formatClock(placement.sourceDuration ?? 0, true)}, which exceeds this ${formatClock(placement.clipDuration ?? clipDuration, true)} clip.`,
@@ -1702,7 +1785,7 @@ export function Step3Subtitles() {
       setOverlayMode("playhead");
       const previewAt = Math.min(last.end - 0.01, last.start + 0.02);
       monitorRef.current?.seekTo(clipStart + previewAt);
-      setPlayhead(Math.max(0, previewAt));
+      commitPlayhead(Math.max(0, previewAt));
 
       if (anyTrimmed) {
         toast.info("Video shortened to fit available gap", {
@@ -1710,7 +1793,7 @@ export function Step3Subtitles() {
         });
       }
     },
-    [clipDuration, clipStart, playhead, pushHistory, selectedClip, selectedClipId, setInserts],
+    [clipDuration, clipStart, commitPlayhead, pushHistory, selectedClip, selectedClipId, setInserts],
   );
 
   const handleBrowseInsertMedia = useCallback(async () => {
@@ -1735,6 +1818,7 @@ export function Step3Subtitles() {
           path: path ?? URL.createObjectURL(file),
           name: file.name || (kind === "image" ? "image.png" : "video.mp4"),
           kind,
+          ...(path ? {} : { file }),
         });
       }
       if (picks.length === 0) {
@@ -1770,9 +1854,9 @@ export function Step3Subtitles() {
           .map((item) => (item.id === insertId ? { ...item, ...patch } : item))
           .sort((a, b) => a.start - b.start || a.end - b.end),
       );
-      setPlayhead((current) => clamp(current, 0, Math.max(0, clipDuration)));
+      commitPlayhead(clamp(playheadRef.current, 0, Math.max(0, clipDuration)));
     },
-    [clipDuration, pushHistory, selectedClipId, setInserts],
+    [clipDuration, commitPlayhead, pushHistory, selectedClipId, setInserts],
   );
 
   const updateInsertRect = useCallback(
@@ -1843,9 +1927,9 @@ export function Step3Subtitles() {
       monitorRef.current?.pause();
       setOverlayMode("playhead");
       monitorRef.current?.seekTo(clipStart + start + 0.02);
-      setPlayhead(start + 0.02);
+      commitPlayhead(start + 0.02);
     },
-    [activeCue, clipDuration, clipStart, pushHistory, selectedClipId, setInserts],
+    [activeCue, clipDuration, clipStart, commitPlayhead, pushHistory, selectedClipId, setInserts],
   );
 
   const replaceInsertFile = useCallback(
@@ -1854,10 +1938,14 @@ export function Step3Subtitles() {
       const picks = await openInsertMediaFiles();
       const pick = picks[0];
       if (!pick) return;
+      const revokeIfBlob = () => {
+        if (pick.path.startsWith("blob:")) URL.revokeObjectURL(pick.path);
+      };
       let meta: { duration: number | null; width: number | null; height: number | null };
       try {
         meta = await probeInsertMedia(pick.path, pick.kind);
       } catch (error) {
+        revokeIfBlob();
         toast.error("Could not load media", {
           description: `${pick.name}: ${error instanceof Error ? error.message : String(error)}`,
         });
@@ -1867,8 +1955,20 @@ export function Step3Subtitles() {
         pick.kind === "video" &&
         (meta.duration === null || meta.duration > clipDuration + 0.001)
       ) {
+        revokeIfBlob();
         toast.error("Video is too long for this clip", {
           description: `${pick.name} cannot replace this insert because it is longer than the clip.`,
+        });
+        return;
+      }
+      if (
+        pick.kind === "video" &&
+        meta.duration !== null &&
+        meta.duration < MIN_INSERT_SECONDS - 0.001
+      ) {
+        revokeIfBlob();
+        toast.error("Video is too short", {
+          description: `${pick.name} must be at least ${MIN_INSERT_SECONDS}s long.`,
         });
         return;
       }
@@ -1876,25 +1976,34 @@ export function Step3Subtitles() {
       const latestCues = projectNow?.subtitles[selectedClipId] ?? [];
       const latestInserts = projectNow?.inserts?.[selectedClipId] ?? [];
       const target = latestInserts.find((item) => item.id === insertId);
-      if (!target || !projectNow) return;
-      // The replacement is owned by the session too, so it travels with the
-      // session and cannot be lost when the original file is moved.
-      let ownedPath: string | null = null;
-      try {
-        ownedPath = await ownSessionAsset(projectNow.id, pick);
-        if (ownedPath && pick.path.startsWith("blob:")) {
-          URL.revokeObjectURL(pick.path);
-        }
-      } catch (error) {
-        toast.error("Could not store the media", {
-          description: `${pick.name}: ${error instanceof Error ? error.message : String(error)}`,
-        });
+      if (!target || !projectNow) {
+        revokeIfBlob();
         return;
       }
       const end =
         pick.kind === "video" && meta.duration !== null
           ? Math.min(target.end, target.start + meta.duration)
           : target.end;
+      if (pick.kind === "video" && end - target.start < MIN_INSERT_SECONDS - 0.001) {
+        revokeIfBlob();
+        toast.error("Video is too short for this slot", {
+          description: `${pick.name} must be at least ${MIN_INSERT_SECONDS}s long.`,
+        });
+        return;
+      }
+      // The replacement is owned by the session too, so it travels with the
+      // session and cannot be lost when the original file is moved.
+      let ownedPath: string | null = null;
+      try {
+        ownedPath = await ownSessionAsset(projectNow.id, pick);
+        if (ownedPath) revokeIfBlob();
+      } catch (error) {
+        revokeIfBlob();
+        toast.error("Could not store the media", {
+          description: `${pick.name}: ${error instanceof Error ? error.message : String(error)}`,
+        });
+        return;
+      }
       pushHistory(selectedClipId, latestCues, undefined, latestInserts);
       setInserts(
         selectedClipId,
@@ -1942,6 +2051,18 @@ export function Step3Subtitles() {
             if (!owningProjectId || current?.id !== owningProjectId) return;
             const list = current.inserts?.[selectedClipId] ?? [];
             if (list.some((item) => item.id === removed.id)) return;
+            const overlapsExisting = list.some(
+              (item) =>
+                item.start < removed.end + INSERT_NEIGHBOUR_GAP - 0.001 &&
+                item.end > removed.start - INSERT_NEIGHBOUR_GAP + 0.001,
+            );
+            if (overlapsExisting) {
+              toast.error("Cannot restore insert", {
+                description: "Another insert now overlaps that time range.",
+              });
+              return;
+            }
+            pushHistory(selectedClipId, current.subtitles[selectedClipId] ?? [], undefined, list);
             useProjectStore
               .getState()
               .setInserts(
@@ -1988,7 +2109,7 @@ export function Step3Subtitles() {
       if (settingsOpen || configStep !== null || !selectedClipId || clipDuration <= 0) return;
       if (
         document.querySelector(
-          '[data-slot="dialog-content"][data-state="open"], [data-vaul-drawer][data-state="open"], [data-slot="popover-content"][data-state="open"], [data-slot="select-content"][data-state="open"]',
+          '[data-slot="alert-dialog-content"][data-state="open"], [data-slot="dialog-content"][data-state="open"], [data-vaul-drawer][data-state="open"], [data-slot="popover-content"][data-state="open"], [data-slot="select-content"][data-state="open"]',
         )
       ) {
         return;
@@ -2243,7 +2364,7 @@ export function Step3Subtitles() {
       monitorRef.current?.pause();
       const seekOffset = Math.min(0.02, Math.max(0, (second.end - second.start) * 0.1));
       monitorRef.current?.seekTo((selectedClip?.start ?? 0) + second.start + seekOffset);
-      setPlayhead(second.start + seekOffset);
+      commitPlayhead(second.start + seekOffset);
 
       const methodLabel =
         timing.method === "playhead"
@@ -2260,6 +2381,7 @@ export function Step3Subtitles() {
     [
       arabicMaxCharsPerLine,
       clipStart,
+      commitPlayhead,
       maxCharsPerLine,
       pushHistory,
       selectedClip,
@@ -2310,6 +2432,7 @@ export function Step3Subtitles() {
   const handleSplitAtPlayhead = useCallback(
     (cue: SubtitleCue) => {
       if (!selectedClipId) return;
+      const currentPlayhead = playheadRef.current;
       if (cue.end - cue.start < MIN_SPLITTABLE_DURATION - 0.001) {
         toast.error("This line is too short to split", {
           description: "Make the surrounding lines longer first.",
@@ -2317,8 +2440,8 @@ export function Step3Subtitles() {
         return;
       }
       if (
-        playhead < cue.start + MIN_CUE_SECONDS - 0.001 ||
-        playhead > cue.end - MIN_CUE_SECONDS + 0.001
+        currentPlayhead < cue.start + MIN_CUE_SECONDS - 0.001 ||
+        currentPlayhead > cue.end - MIN_CUE_SECONDS + 0.001
       ) {
         toast.error("Move the playhead inside this line first", {
           description: "Drag the top ruler on the subtitle track where the next line starts.",
@@ -2363,15 +2486,15 @@ export function Step3Subtitles() {
           cueStart: cue.start,
           cueEnd: cue.end,
           clipStart,
-          playhead,
+          playhead: currentPlayhead,
           field: preferred,
           text,
           segments: useProjectStore.getState().project?.transcript?.segments ?? null,
         });
       }
-      handleSplit(cue.id, preferred, offset, playhead);
+      handleSplit(cue.id, preferred, offset, currentPlayhead);
     },
-    [clipStart, handleSplit, playhead, selectedClipId],
+    [clipStart, handleSplit, selectedClipId],
   );
 
   const handleSetEdgeToPlayhead = useCallback(
@@ -2385,7 +2508,7 @@ export function Step3Subtitles() {
       const next = index + 1 < sorted.length ? sorted[index + 1] : null;
       const lowerBound = prev ? prev.end + NEIGHBOUR_GAP : 0;
       const upperBound = next ? next.start - NEIGHBOUR_GAP : clipDuration;
-      const target = roundTime(playhead);
+      const target = roundTime(playheadRef.current);
 
       if (edge === "start") {
         const maxStart = roundTime(cue.end - MIN_CUE_SECONDS);
@@ -2399,7 +2522,7 @@ export function Step3Subtitles() {
       const nextEnd = clamp(target, minEnd, roundTime(upperBound));
       updateCueTime(cue.id, cue.start, nextEnd);
     },
-    [clipDuration, playhead, selectedClipId, updateCueTime],
+    [clipDuration, selectedClipId, updateCueTime],
   );
 
   const handleMerge = useCallback(
@@ -2408,9 +2531,10 @@ export function Step3Subtitles() {
       manualEditClipsRef.current.add(selectedClipId);
       setRebuildHint(false);
       const latest = useProjectStore.getState().project?.subtitles[selectedClipId] ?? [];
-      const index = latest.findIndex((cue) => cue.id === cueId);
-      const cue = latest[index];
-      const following = latest[index + 1];
+      const sorted = [...latest].sort((a, b) => a.start - b.start);
+      const index = sorted.findIndex((cue) => cue.id === cueId);
+      const cue = sorted[index];
+      const following = sorted[index + 1];
       if (!cue || !following) return;
 
       const arabic = wrapArabicText(
@@ -2423,7 +2547,8 @@ export function Step3Subtitles() {
       );
       const merged: SubtitleCue = {
         ...cue,
-        end: following.end,
+        start: Math.min(cue.start, following.start),
+        end: Math.max(cue.end, following.end),
         arabic,
         thai,
         source: undefined,
@@ -2434,9 +2559,12 @@ export function Step3Subtitles() {
         reviewed: false,
         edited: true,
       };
-      const next = latest
+      const next = sorted
         .filter((item) => item.id !== following.id)
         .map((item) => (item.id === cue.id ? merged : item));
+      if (index === 0) {
+        seekKeyRef.current = `${selectedClipId}:${next[0]?.id ?? "empty"}`;
+      }
       pushHistory(selectedClipId, latest);
       setSubtitles(selectedClipId, next);
       setActiveCueId(merged.id);
@@ -2460,6 +2588,9 @@ export function Step3Subtitles() {
       if (!removed) return;
 
       const next = latest.filter((cue) => cue.id !== cueId);
+      if (index === 0) {
+        seekKeyRef.current = `${selectedClipId}:${next[0]?.id ?? "empty"}`;
+      }
       pushHistory(selectedClipId, latest);
       setSubtitles(selectedClipId, next);
       const fallback = next[Math.min(index, next.length - 1)] ?? null;
@@ -2506,54 +2637,66 @@ export function Step3Subtitles() {
     if (!selectedClipId || !selectedClip) return;
     manualEditClipsRef.current.add(selectedClipId);
     setRebuildHint(false);
+    const currentPlayhead = playheadRef.current;
     const latest = useProjectStore.getState().project?.subtitles[selectedClipId] ?? [];
     const sorted = [...latest].sort((a, b) => a.start - b.start);
     const findFreeGap = (): { start: number; end: number } | null => {
       const candidates: Array<{ start: number; end: number }> = [];
       let cursor = 0;
       for (const cue of sorted) {
-        if (cue.start - cursor >= 0.25) {
-          candidates.push({ start: cursor, end: cue.start });
+        const gapStart = cursor > 0 ? cursor + NEIGHBOUR_GAP : 0;
+        const gapEnd = cue.start - NEIGHBOUR_GAP;
+        if (gapEnd - gapStart >= 0.25) {
+          candidates.push({ start: gapStart, end: gapEnd });
         }
         cursor = Math.max(cursor, cue.end);
       }
-      if (clipDuration - cursor >= 0.25) {
-        candidates.push({ start: cursor, end: clipDuration });
+      const tailStart = cursor > 0 ? cursor + NEIGHBOUR_GAP : 0;
+      if (clipDuration - tailStart >= 0.25) {
+        candidates.push({ start: tailStart, end: clipDuration });
       }
-      const containing = candidates.find((g) => playhead >= g.start && playhead <= g.end);
+      const containing = candidates.find(
+        (g) => currentPlayhead >= g.start && currentPlayhead <= g.end,
+      );
       if (containing) {
-        const s = Math.max(playhead, containing.start);
+        const s = Math.max(currentPlayhead, containing.start);
         if (containing.end - s >= 0.25) {
           return { start: s, end: Math.min(s + 2.5, containing.end) };
         }
       }
-      const nextGap = candidates.find((g) => g.start >= playhead) ?? candidates[0] ?? null;
+      const nextGap =
+        candidates.find((g) => g.start >= currentPlayhead) ?? candidates[0] ?? null;
       if (!nextGap) return null;
       return { start: nextGap.start, end: Math.min(nextGap.start + 2.5, nextGap.end) };
     };
     const slot = findFreeGap();
-    if (!slot || slot.end - slot.start < 0.25) {
+    const start = slot ? roundTime(slot.start) : 0;
+    const end = slot ? roundTime(slot.end) : 0;
+    const overlapsExisting = sorted.some(
+      (item) => item.start < end + 0.001 && item.end > start - 0.001,
+    );
+    if (!slot || end - start < MIN_CUE_SECONDS || overlapsExisting) {
       toast.error("No room for a new line here", {
         description: "Move the playhead, or shorten a neighbouring line first.",
       });
       return;
     }
-    const { start, end } = slot;
     const cue: SubtitleCue = {
       id: crypto.randomUUID(),
-      start: Math.round(start * 100) / 100,
-      end: Math.round(end * 100) / 100,
+      start,
+      end,
       arabic: "",
       thai: "",
       reviewed: false,
     };
+    const sortedNext = [...latest, cue].sort((a, b) => a.start - b.start);
+    if (sortedNext[0]?.id === cue.id) {
+      seekKeyRef.current = `${selectedClipId}:${cue.id}`;
+    }
     pushHistory(selectedClipId, latest);
-    setSubtitles(
-      selectedClipId,
-      [...latest, cue].sort((a, b) => a.start - b.start),
-    );
+    setSubtitles(selectedClipId, sortedNext);
     setActiveCueId(cue.id);
-  }, [clipDuration, playhead, pushHistory, selectedClip, selectedClipId, setSubtitles]);
+  }, [clipDuration, pushHistory, selectedClip, selectedClipId, setSubtitles]);
 
   /* ---------------------------- verification --------------------------- */
 
@@ -2580,6 +2723,10 @@ export function Step3Subtitles() {
 
       if (result.source === "unmatched" || result.source === "needs_model") {
         if (clipId && projectId) {
+          const liveNow = useProjectStore.getState().project;
+          if (liveNow?.id === projectId) {
+            pushHistory(clipId, liveNow.subtitles[clipId] ?? []);
+          }
           deliverTaskResult(projectId, {
             kind: "verify",
             clipId,
@@ -2604,6 +2751,10 @@ export function Step3Subtitles() {
       }
 
       if (clipId && projectId) {
+        const liveNow = useProjectStore.getState().project;
+        if (liveNow?.id === projectId) {
+          pushHistory(clipId, liveNow.subtitles[clipId] ?? []);
+        }
         // Route by project id: a session switch mid-check must not write into
         // whatever project happens to be open when the reply lands.
         deliverTaskResult(projectId, {
@@ -2644,7 +2795,7 @@ export function Step3Subtitles() {
       }
       return "verified";
     },
-    [arabicMaxCharsPerLine, selectedClipId],
+    [arabicMaxCharsPerLine, pushHistory, selectedClipId],
   );
 
   const handleVerify = useCallback(
@@ -2701,6 +2852,7 @@ export function Step3Subtitles() {
     let checked = 0;
     let corpus = 0;
     let unmatched = 0;
+    let pushedBatchUndo = false;
 
     useJobStore.getState().startTask({
       kind: "verify",
@@ -2757,6 +2909,13 @@ export function Step3Subtitles() {
               }
             }
             if (chunkLines.length) {
+              if (!pushedBatchUndo) {
+                const liveNow = useProjectStore.getState().project;
+                if (liveNow?.id === projectId) {
+                  pushHistory(clipId, liveNow.subtitles[clipId] ?? []);
+                  pushedBatchUndo = true;
+                }
+              }
               deliverTaskResult(projectId, { kind: "verify", clipId, lines: chunkLines });
             }
             checked += chunk.length;
@@ -2801,7 +2960,7 @@ export function Step3Subtitles() {
         });
       },
     });
-  }, [arabicMaxCharsPerLine, selectedClipId]);
+  }, [arabicMaxCharsPerLine, pushHistory, selectedClipId]);
 
   /* ------------------------------ keyboard ----------------------------- */
 
@@ -2810,7 +2969,7 @@ export function Step3Subtitles() {
       if (settingsOpen || configStep !== null) return;
       if (
         document.querySelector(
-          '[data-slot="dialog-content"][data-state="open"], [data-vaul-drawer][data-state="open"], [data-slot="popover-content"][data-state="open"], [data-slot="select-content"][data-state="open"]',
+          '[data-slot="alert-dialog-content"][data-state="open"], [data-slot="dialog-content"][data-state="open"], [data-vaul-drawer][data-state="open"], [data-slot="popover-content"][data-state="open"], [data-slot="select-content"][data-state="open"]',
         )
       ) {
         return;
@@ -2843,14 +3002,6 @@ export function Step3Subtitles() {
         return;
       }
 
-      if (
-        target &&
-        target.closest(
-          'button, a, summary, [role="button"], [role="slider"], [role="separator"], [role="switch"], [role="tab"]',
-        )
-      ) {
-        return;
-      }
       if (event.metaKey || event.ctrlKey || event.altKey) return;
 
       if (event.key === "Escape") {
@@ -2869,6 +3020,15 @@ export function Step3Subtitles() {
       if ((event.key === "Delete" || event.key === "Backspace") && selectedInsertId) {
         event.preventDefault();
         deleteInsert(selectedInsertId);
+        return;
+      }
+
+      if (
+        target &&
+        target.closest(
+          'button, a, summary, [role="button"], [role="slider"], [role="separator"], [role="switch"], [role="tab"]',
+        )
+      ) {
         return;
       }
 
@@ -3437,12 +3597,12 @@ export function Step3Subtitles() {
                     options={[
                       {
                         value: "blur-fill",
-                        label: FRAMING_LABELS["blur-fill"],
+                        label: L(FRAMING_LABELS["blur-fill"]),
                         hint: "Keeps the slide visible inside blurred bars",
                       },
                       {
                         value: "center-crop",
-                        label: FRAMING_LABELS["center-crop"],
+                        label: L(FRAMING_LABELS["center-crop"]),
                         hint: "Crops to fill the frame",
                       },
                     ]}
@@ -3481,7 +3641,7 @@ export function Step3Subtitles() {
                 onSelectInsert={setSelectedInsertId}
                 onCommitInsertRect={updateInsertRect}
                 onTimeUpdate={handleMonitorTime}
-                onPlayingChange={setPlaying}
+                onPlayingChange={handlePlayingChange}
                 onTogglePlay={togglePlay}
               />
             </ResizablePanel>
@@ -3498,8 +3658,8 @@ export function Step3Subtitles() {
               id={STEP3_TIMELINE_PANE_ID}
               defaultSize={STEP3_TIMELINE_DEFAULT_PX}
               minSize={STEP3_TIMELINE_MIN_PX}
-              className="flex min-h-0 flex-col gap-1 px-3 pt-1 pb-1.5"
-              style={{ overflow: "hidden" }}
+              className="flex min-h-0 flex-col gap-1 overflow-y-auto px-3 pt-1 pb-1.5"
+              style={{ overflowX: "hidden", overflowY: "auto" }}
             >
               <div className="flex shrink-0 flex-wrap items-center justify-between gap-1">
                 <div className="flex min-w-0 items-center gap-0.5">
@@ -3597,7 +3757,7 @@ export function Step3Subtitles() {
                               variant="secondary"
                               size="xs"
                               aria-label={L("Edit selected insert")}
-                              className="max-w-[62px] gap-1 px-1.5 text-[11px]"
+                              className="max-w-[140px] gap-1 px-1.5 text-[11px]"
                             >
                               {selectedInsert.kind === "video" ? (
                                 <Film className="size-3 shrink-0" />
@@ -3766,16 +3926,18 @@ export function Step3Subtitles() {
                 }}
                 onSelectInsert={setSelectedInsertId}
                 onSeek={(seconds) => {
+                  viewDirtyRef.current = true;
                   monitorRef.current?.pause();
                   setOverlayMode("playhead");
                   monitorRef.current?.seekTo(clipStart + seconds);
-                  setPlayhead(seconds);
+                  commitPlayhead(seconds);
                 }}
                 onScrubEdge={(seconds) => {
+                  viewDirtyRef.current = true;
                   monitorRef.current?.pause();
                   setOverlayMode("playhead");
                   monitorRef.current?.seekTo(clipStart + seconds);
-                  setPlayhead(seconds);
+                  commitPlayhead(seconds);
                 }}
                 onChangeCueTime={updateCueTime}
                 onChangeCuePair={updateCuePair}
@@ -4085,14 +4247,17 @@ export function Step3Subtitles() {
                   ) : null}
 
                   {cue.originalText ? (
-                    <details className="mt-1.5">
-                      <summary className="cursor-default text-[11px] text-muted-foreground/80">
+                    <Collapsible className="mt-1.5">
+                      <CollapsibleTrigger className="group flex items-center gap-1 text-[11px] text-muted-foreground/80 hover:text-foreground">
+                        <ChevronDown className="size-3 transition-transform group-data-[state=open]:rotate-180" />
                         Original Thai transcription
-                      </summary>
-                      <p lang="th" className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                        {cue.originalText}
-                      </p>
-                    </details>
+                      </CollapsibleTrigger>
+                      <CollapsibleContent>
+                        <p lang="th" className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                          {cue.originalText}
+                        </p>
+                      </CollapsibleContent>
+                    </Collapsible>
                   ) : null}
 
                   <div className="mt-2 flex flex-wrap items-center gap-1">
@@ -4178,7 +4343,11 @@ export function Step3Subtitles() {
           <Button
             size="sm"
             className="gap-1.5"
-            disabled={cues.length === 0 && !subtitlesSkipped}
+            disabled={
+              !approvedClips.some(
+                (clip) => clip.skipSubtitles === true || (project.subtitles[clip.id]?.length ?? 0) > 0,
+              )
+            }
             onClick={() => setStep(4)}
           >
             <Smartphone className="size-3.5" />

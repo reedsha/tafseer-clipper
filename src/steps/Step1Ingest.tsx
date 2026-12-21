@@ -91,6 +91,23 @@ import { useUiStore } from "@/store/uiStore";
 const SHORT_CLIP_HINT_SECONDS = 180;
 const LONG_LECTURE_HINT_SECONDS = 900;
 
+function TranscribeElapsed({ startedAt }: { startedAt: number }) {
+  const [elapsed, setElapsed] = useState(() => (Date.now() - startedAt) / 1000);
+  useEffect(() => {
+    const tick = () => setElapsed((Date.now() - startedAt) / 1000);
+    tick();
+    const timer = window.setInterval(tick, 1_000);
+    return () => window.clearInterval(timer);
+  }, [startedAt]);
+  return (
+    <NumberFlow
+      value={elapsed >= 60 ? Math.floor(elapsed / 60) : Math.floor(elapsed)}
+      suffix={elapsed >= 60 ? " min elapsed" : "s elapsed"}
+      format={{ maximumFractionDigits: 0 }}
+    />
+  );
+}
+
 export function Step1Ingest() {
   const project = useProjectStore((state) => state.project);
   const setStep = useProjectStore((state) => state.setStep);
@@ -122,7 +139,6 @@ export function Step1Ingest() {
   const [promptOpen, setPromptOpen] = useState(false);
   const [pendingReplace, setPendingReplace] = useState<{ path: string; name: string } | null>(null);
   const [pendingSubtitleOnlySwitch, setPendingSubtitleOnlySwitch] = useState(false);
-  const [elapsed, setElapsed] = useState(0);
 
   // The job lives in `jobStore`, so switching steps (or sessions) never aborts
   // a transcription and the progress survives a remount.
@@ -132,6 +148,9 @@ export function Step1Ingest() {
 
   const busyRef = useRef(false);
   const manualResolutionProjectIdRef = useRef<string | null>(null);
+  const prevProjectIdRef = useRef<string | null>(project?.id ?? null);
+  const lectureRadioRef = useRef<HTMLButtonElement>(null);
+  const subtitleRadioRef = useRef<HTMLButtonElement>(null);
   // The session's own settings, including the glossary captured at creation.
   const sessionConfig = useSessionConfig();
 
@@ -139,11 +158,19 @@ export function Step1Ingest() {
     busyRef.current = busy;
   }, [busy]);
 
-  // A project switch must not leave another session's staged browser file or
-  // manual-aspect-ratio lock on screen. The running job is untouched; its
-  // result is routed to the project that started it by `jobStore`.
+  // A project switch must clear transient dialogs/staged browser files so
+  // nothing from the previous session leaks onto the new one. The running job
+  // stays untouched and routes its result by project id in `jobStore`.
   useEffect(() => {
-    manualResolutionProjectIdRef.current = null;
+    const nextId = project?.id ?? null;
+    if (prevProjectIdRef.current !== nextId) {
+      prevProjectIdRef.current = nextId;
+      manualResolutionProjectIdRef.current = null;
+      setBrowserFile(null);
+      setPendingReplace(null);
+      setPendingSubtitleOnlySwitch(false);
+      return;
+    }
     const current = useProjectStore.getState().project;
     if (current?.sourcePath || current?.transcript) setBrowserFile(null);
   }, [project?.id, project?.sourcePath]);
@@ -185,18 +212,6 @@ export function Step1Ingest() {
     },
     [mode, setProjectMode],
   );
-
-  useEffect(() => {
-    if (!busy || !transcribeJob) {
-      setElapsed(0);
-      return;
-    }
-    const startedAt = transcribeJob.startedAt;
-    const tick = () => setElapsed((Date.now() - startedAt) / 1000);
-    tick();
-    const timer = window.setInterval(tick, 250);
-    return () => window.clearInterval(timer);
-  }, [busy, transcribeJob?.startedAt]);
 
   /** Vendor-neutral acceleration state derived from GET /health. */
   const acceleration = describeAcceleration(sidecar.health);
@@ -293,11 +308,18 @@ export function Step1Ingest() {
   );
 
   useEffect(() => {
+    const canAcceptDrop = () => {
+      const ui = useUiStore.getState();
+      return !ui.settingsOpen && ui.configStep === null;
+    };
     const unsubscribe = subscribeNativeDrops({
-      onEnter: () => setDragging(true),
+      onEnter: () => {
+        if (canAcceptDrop()) setDragging(true);
+      },
       onLeave: () => setDragging(false),
       onDrop: (paths) => {
         setDragging(false);
+        if (!canAcceptDrop()) return;
         const path = paths.find((candidate) => hasLectureExtension(candidate));
         if (!path) {
           if (paths.length > 0) {
@@ -432,15 +454,18 @@ export function Step1Ingest() {
     if (settings.transcriptionMode === "cloud") {
       const sttGap = describeSttGap(settings);
       if (sttGap) {
-        // The model lives in the Upload configuration; the connection lives in
-        // Settings. Send the user to whichever screen owns the missing piece.
+        // Dedicated speech-service address/model live in Upload config; the
+        // shared AI connection lives in Settings → AI connection.
         const missingModel = sttGap.includes("model");
+        const dedicatedConfigGap =
+          sttConnection.dedicated && !sttGap.includes("key");
+        const openUploadConfig = missingModel || dedicatedConfigGap;
         toast.error("Cloud transcription isn't set up", {
-          description: missingModel
-            ? "Choose a speech-to-text model in the Upload configuration."
+          description: openUploadConfig
+            ? `Choose ${sttGap} in the Upload configuration.`
             : `Add ${sttGap} in Settings, or switch the engine to “This computer”.`,
         });
-        if (missingModel) {
+        if (openUploadConfig) {
           useUiStore.getState().openConfig(1);
         } else {
           useUiStore.getState().openSettings("connection");
@@ -676,11 +701,27 @@ export function Step1Ingest() {
             role="radiogroup"
             aria-label={L("Workflow mode")}
             className="grid gap-3 sm:grid-cols-2"
+            onKeyDown={(event) => {
+              if (
+                event.key !== "ArrowLeft" &&
+                event.key !== "ArrowRight" &&
+                event.key !== "ArrowUp" &&
+                event.key !== "ArrowDown"
+              ) {
+                return;
+              }
+              event.preventDefault();
+              const nextMode: ProjectMode = subtitleOnly ? "lecture" : "subtitle-only";
+              requestModeChange(nextMode);
+              (nextMode === "lecture" ? lectureRadioRef : subtitleRadioRef).current?.focus();
+            }}
           >
             <button
+              ref={lectureRadioRef}
               type="button"
               role="radio"
               aria-checked={!subtitleOnly}
+              tabIndex={!subtitleOnly ? 0 : -1}
               disabled={busy}
               onClick={() => requestModeChange("lecture")}
               className={cn(
@@ -706,9 +747,11 @@ export function Step1Ingest() {
             </button>
 
             <button
+              ref={subtitleRadioRef}
               type="button"
               role="radio"
               aria-checked={subtitleOnly}
+              tabIndex={subtitleOnly ? 0 : -1}
               disabled={busy}
               onClick={() => requestModeChange("subtitle-only")}
               className={cn(
@@ -737,42 +780,47 @@ export function Step1Ingest() {
           <div className="grid gap-5 lg:grid-cols-[minmax(0,1.25fr)_minmax(330px,0.75fr)]">
             <div className="space-y-4">
               <section
-                role="button"
-                tabIndex={busy ? -1 : 0}
-                aria-label={
-                  subtitleOnly
-                    ? "Drop a clip video or browse"
-                    : "Drop a lecture video or browse"
-                }
-                aria-disabled={busy}
-                onClick={() => void handleBrowse()}
-                onKeyDown={handleDropzoneKeyDown}
                 onDragEnter={handleDragEnter}
                 onDragOver={handleDragEnter}
                 onDragLeave={handleDragLeave}
                 onDrop={handleDrop}
                 data-dragging={dragging ? "true" : undefined}
                 className={cn(
-                  "dropzone-glow group relative isolate flex min-h-[290px] cursor-pointer flex-col items-center justify-center overflow-hidden rounded-xl border border-dashed border-border bg-card/40 px-8 py-9 text-center outline-none transition-[border-color,background-color,box-shadow] duration-300",
-                  "hover:border-ring/40 hover:bg-card/60 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/30",
+                  "dropzone-glow group relative isolate flex min-h-[290px] flex-col items-center justify-center overflow-hidden rounded-xl border border-dashed border-border bg-card/40 px-8 py-9 text-center transition-[border-color,background-color,box-shadow] duration-300",
+                  "hover:border-ring/40 hover:bg-card/60 has-[>button:focus-visible]:border-ring has-[>button:focus-visible]:ring-[3px] has-[>button:focus-visible]:ring-ring/30",
                   dragging && "border-ring/70 bg-accent/25",
                   busy && "pointer-events-none opacity-70",
                 )}
               >
+                <button
+                  type="button"
+                  tabIndex={busy ? -1 : 0}
+                  disabled={busy}
+                  aria-label={
+                    subtitleOnly
+                      ? "Drop a clip video or browse"
+                      : "Drop a lecture video or browse"
+                  }
+                  onClick={() => void handleBrowse()}
+                  onKeyDown={handleDropzoneKeyDown}
+                  className="absolute inset-0 z-0 cursor-pointer rounded-xl outline-none"
+                />
                 <div
                   className={cn(
-                    "flex size-14 items-center justify-center rounded-2xl border border-border bg-secondary/60 shadow-sm transition-transform duration-300",
+                    "pointer-events-none relative z-10 flex size-14 items-center justify-center rounded-2xl border border-border bg-secondary/60 shadow-sm transition-transform duration-300",
                     dragging ? "scale-105" : "group-hover:-translate-y-0.5",
                   )}
                 >
                   <FileVideo2 className="size-6 text-foreground/80" />
                 </div>
-                <h2 className="mt-4 text-base font-medium text-foreground">{dropTitle}</h2>
-                <p className="mt-1 max-w-sm text-xs leading-relaxed text-muted-foreground">
+                <h2 className="pointer-events-none relative z-10 mt-4 text-base font-medium text-foreground">
+                  {dropTitle}
+                </h2>
+                <p className="pointer-events-none relative z-10 mt-1 max-w-sm text-xs leading-relaxed text-muted-foreground">
                   {dropDescription}
                 </p>
 
-                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                <div className="relative z-10 mt-4 flex flex-wrap items-center justify-center gap-2">
                   <Button
                     variant="secondary"
                     size="sm"
@@ -800,7 +848,7 @@ export function Step1Ingest() {
                 </div>
 
                 {displayName ? (
-                  <div className="mt-5 flex w-full max-w-md items-center gap-2 rounded-md border border-border bg-background/50 px-3 py-2 text-left">
+                  <div className="relative z-10 mt-5 flex w-full max-w-md items-center gap-2 rounded-md border border-border bg-background/50 px-3 py-2 text-left">
                     <FileVideo2 className="size-3.5 shrink-0 text-muted-foreground" />
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-xs font-medium text-foreground">{displayName}</p>
@@ -987,11 +1035,9 @@ export function Step1Ingest() {
                   </div>
                   <div className="mt-3 flex items-center justify-between gap-3">
                     <span className="text-xs tabular-nums text-muted-foreground">
-                      <NumberFlow
-                        value={elapsed >= 60 ? Math.floor(elapsed / 60) : Math.floor(elapsed)}
-                        suffix={elapsed >= 60 ? " min elapsed" : "s elapsed"}
-                        format={{ maximumFractionDigits: 0 }}
-                      />
+                      {transcribeJob ? (
+                        <TranscribeElapsed startedAt={transcribeJob.startedAt} />
+                      ) : null}
                     </span>
                     <Button
                       variant="outline"
@@ -1046,7 +1092,7 @@ export function Step1Ingest() {
 
                   <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
                     <SidecarStatusDot status={sidecar.status} />
-                    <span>{SIDECAR_STATUS_LABEL[sidecar.status]}</span>
+                    <span>{L(SIDECAR_STATUS_LABEL[sidecar.status])}</span>
                     <span className="text-muted-foreground/50">·</span>
                     <span className="truncate">{transcriptionDetail}</span>
                   </div>
@@ -1177,13 +1223,13 @@ export function Step1Ingest() {
                         options={[
                           {
                             value: "blur-fill",
-                            label: FRAMING_LABELS["blur-fill"],
-                            hint: "Keeps the frame visible inside blurred bars",
+                            label: L(FRAMING_LABELS["blur-fill"]),
+                            hint: L("Keeps the frame visible inside blurred bars"),
                           },
                           {
                             value: "center-crop",
-                            label: FRAMING_LABELS["center-crop"],
-                            hint: "Crops to fill the frame",
+                            label: L(FRAMING_LABELS["center-crop"]),
+                            hint: L("Crops to fill the frame"),
                           },
                         ]}
                         onChange={(value) => applyExportDefaults({ framing: value })}
@@ -1235,19 +1281,19 @@ export function Step1Ingest() {
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Replace the open project?</DialogTitle>
+            <DialogTitle>{L("Start a new session from this video?")}</DialogTitle>
             <DialogDescription>
-              {project?.name ?? "The current project"} already has a transcript or clips. Loading{" "}
-              {pendingReplace?.name ?? "the new lecture"} starts a fresh project; the current
-              auto-save stays in Sessions.
+              {project?.name ?? "The current session"} already has a transcript or clips. Loading{" "}
+              {pendingReplace?.name ?? "the new video"} starts a fresh session — your current
+              session stays saved in Sessions.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" size="sm" onClick={() => setPendingReplace(null)}>
-              Cancel
+              {L("Cancel")}
             </Button>
             <Button size="sm" onClick={handleReplaceConfirm}>
-              Replace lecture
+              {L("Start new session")}
             </Button>
           </DialogFooter>
         </DialogContent>

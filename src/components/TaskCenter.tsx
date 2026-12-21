@@ -42,8 +42,8 @@ function TaskRow({
         <Button
           variant="ghost"
           size="icon-xs"
-          aria-label={`Cancel ${label}`}
-          title={`Cancel ${label}`}
+          aria-label={`Cancel ${label} (${project})`}
+          title={`Cancel ${label} (${project})`}
           onClick={onCancel}
           className="shrink-0 text-muted-foreground"
         >
@@ -93,7 +93,9 @@ export function TaskCenter() {
           className="h-auto gap-1.5 px-2 py-1 text-[11px] font-normal text-muted-foreground hover:text-foreground"
         >
           <ListTodo className="size-3.5" />
-          <span className="tabular-nums">{total}</span>
+          <span className="tabular-nums">
+            <NumberFlow value={total} />
+          </span>
         </Button>
       </PopoverTrigger>
       <PopoverContent align="end" className="w-80 p-2">

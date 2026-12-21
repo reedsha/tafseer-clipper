@@ -58,6 +58,8 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(
     const videoRef = useRef<HTMLVideoElement>(null);
     const pendingSeekRef = useRef<number | null>(null);
     const pendingPlayRef = useRef(false);
+    const activeSrcRef = useRef<string | null>(src);
+    activeSrcRef.current = src;
     const [currentTime, setCurrentTime] = useState(0);
     const [playing, setPlaying] = useState(false);
     const [muted, setMuted] = useState(false);
@@ -153,7 +155,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(
     function handleLoadedMetadata() {
       const video = videoRef.current;
       if (!video) return;
-      if (pendingSeekRef.current != null) {
+      if (pendingSeekRef.current != null && video.readyState >= 1) {
         const target = pendingSeekRef.current;
         pendingSeekRef.current = null;
         video.currentTime = clamp(
@@ -164,7 +166,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(
         setCurrentTime(video.currentTime);
         onTimeUpdate?.(video.currentTime);
       }
-      if (pendingPlayRef.current) {
+      if (pendingPlayRef.current && video.readyState >= 2) {
         pendingPlayRef.current = false;
         void video.play().catch(() => {});
       }
@@ -216,6 +218,8 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(
               className="absolute inset-0 h-full w-full object-contain"
               onClick={togglePlay}
               onLoadedMetadata={handleLoadedMetadata}
+              onLoadedData={handleLoadedMetadata}
+              onCanPlay={handleLoadedMetadata}
               onTimeUpdate={handleTimeUpdate}
               onSeeked={handleTimeUpdate}
               onPlay={handlePlay}
@@ -227,6 +231,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(
                   const probe = target
                     ? await probeMediaSrc(target)
                     : { ok: false, status: null, size: null };
+                  if (activeSrcRef.current !== target) return;
                   const kind = classifyMediaFailure(code, probe);
                   setError({ kind, message: mediaFailureMessage(kind) });
                   if (kind === "missing" || kind === "forbidden") {
@@ -252,7 +257,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(
               ) : null}
               {!src ? (
                 <p className="max-w-sm text-[11px] leading-relaxed text-muted-foreground/70">
-                  The lecture is opened through Tauri's asset protocol. The waveform and trim
+                  Local video preview works in the installed desktop app. The waveform and trim
                   controls keep working without it.
                 </p>
               ) : null}

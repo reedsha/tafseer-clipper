@@ -55,14 +55,14 @@ export default function App() {
   const settingsOpen = useUiStore((state) => state.settingsOpen);
   const configStep = useUiStore((state) => state.configStep);
   const closeConfig = useUiStore((state) => state.closeConfig);
-  const project = useProjectStore((state) => state.project);
+  const projectId = useProjectStore((state) => state.project?.id ?? null);
+  const hasProject = projectId !== null;
 
-  // Deleting the open session clears `project`, which drops the user onto the
-  // landing screen. A stage configuration from that session must not linger on
-  // top of it when a new session is created later.
+  // Switching or deleting a session closes any open stage configuration so
+  // controls from the previous session never linger over the next one.
   useEffect(() => {
-    if (!project) closeConfig();
-  }, [project, closeConfig]);
+    closeConfig();
+  }, [projectId, closeConfig]);
 
   useEffect(() => {
     void hydrateDesktopSettingsSecrets();
@@ -135,10 +135,13 @@ export default function App() {
   // tooltip) in sync with the renderer's task stores.
   useEffect(() => {
     if (!isDesktopRuntime()) return;
+    let lastCount: number | null = null;
     const sync = () => {
       const count =
         useJobStore.getState().jobs.filter((job) => job.status === "running").length +
         (useRenderStore.getState().job.status === "running" ? 1 : 0);
+      if (count === lastCount) return;
+      lastCount = count;
       void invoke("set_running_jobs", { count }).catch(() => {});
     };
     sync();
@@ -191,7 +194,7 @@ export default function App() {
             <SourceMissingBanner />
             <TranscriptMissingBanner />
             <main className="min-h-0 flex-1 overflow-hidden">
-              {project ? (
+              {hasProject ? (
                 <>
                   {/* A stage configuration replaces only the content area: the recent
                       bar and stepper stay in place and the stages stay clickable. The

@@ -52,31 +52,40 @@ async function quitAfterSaves(): Promise<void> {
 export function CloseRequestDialog() {
   const [open, setOpen] = useState(false);
   const [count, setCount] = useState(0);
+  const [closing, setClosing] = useState(false);
 
   useEffect(() => {
     if (!isDesktopRuntime()) return;
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<number>("app://close-requested", (event) => {
-      const jobs = typeof event.payload === "number" ? event.payload : runningCount();
+      if (disposed) return;
+      const reported = typeof event.payload === "number" ? event.payload : 0;
+      const jobs = Math.max(reported, runningCount());
       if (jobs === 0) {
         // Only session saves were pending: no question to ask, just finish writing.
         void quitAfterSaves();
         return;
       }
       setCount(jobs);
+      setClosing(false);
       setOpen(true);
     }).then((stop) => {
-      unlisten = stop;
+      if (disposed) stop();
+      else unlisten = stop;
     });
-    return () => unlisten?.();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   async function stopAndQuit() {
+    setClosing(true);
     useJobStore.getState().cancelAll();
     if (useRenderStore.getState().job.status === "running") {
       useRenderStore.getState().cancelRender();
     }
-    setOpen(false);
     await quitAfterSaves();
   }
 
@@ -94,7 +103,7 @@ export function CloseRequestDialog() {
   const them = count === 1 ? "it" : "them";
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog open={open} onOpenChange={(next) => !closing && setOpen(next)}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle>
@@ -106,14 +115,16 @@ export function CloseRequestDialog() {
           </DialogDescription>
         </DialogHeader>
         <DialogFooter className="gap-2 sm:justify-between">
-          <Button variant="ghost" onClick={() => setOpen(false)}>
+          <Button variant="ghost" disabled={closing} onClick={() => setOpen(false)}>
             {L("Cancel")}
           </Button>
           <div className="flex flex-wrap items-center justify-end gap-2">
-            <Button variant="outline" onClick={() => void stopAndQuit()}>
-              Stop tasks &amp; quit
+            <Button variant="outline" disabled={closing} onClick={() => void stopAndQuit()}>
+              {closing ? L("Saving & closing…") : L("Stop tasks & quit")}
             </Button>
-            <Button onClick={() => void keepRunning()}>{L("Keep running in tray")}</Button>
+            <Button disabled={closing} onClick={() => void keepRunning()}>
+              {L("Keep running in tray")}
+            </Button>
           </div>
         </DialogFooter>
       </DialogContent>

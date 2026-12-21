@@ -56,16 +56,20 @@ export function Section({
 export function Field({
   label,
   hint,
+  htmlFor,
   children,
 }: {
   label: string;
   hint?: ReactNode;
+  htmlFor?: string;
   children: ReactNode;
 }) {
   return (
     <div className="space-y-1.5">
       <div className="flex items-baseline justify-between gap-3">
-        <Label className="text-xs font-medium text-foreground/90">{label}</Label>
+        <Label htmlFor={htmlFor} className="text-xs font-medium text-foreground/90">
+          {label}
+        </Label>
         {hint ? <span className="text-[11px] text-muted-foreground">{hint}</span> : null}
       </div>
       {children}
@@ -803,7 +807,9 @@ export function ModelSelect({
   const [open, setOpen] = useState(false);
   const [showOthers, setShowOthers] = useState(false);
   const [query, setQuery] = useState("");
+  const [activeIndex, setActiveIndex] = useState(-1);
   const searchRef = useRef<HTMLInputElement>(null);
+  const activeAbortRef = useRef<AbortController | null>(null);
 
   // The shared AI connection needs its key; a dedicated speech service may be
   // keyless (for example a local OpenAI-compatible server).
@@ -821,6 +827,7 @@ export function ModelSelect({
       signal,
     )
       .then((result) => {
+        if (signal.aborted) return;
         const entry: CloudCacheEntry = {
           models: result.models,
           details: result.models_detail ?? null,
@@ -838,27 +845,47 @@ export function ModelSelect({
   };
 
   useEffect(() => {
+    setCustom(false);
+    setQuery("");
+    setShowOthers(false);
+    setActiveIndex(-1);
+  }, [source, cacheKey]);
+
+  useEffect(() => {
+    return () => {
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
     if (source !== "cloud") return;
     if (!cloudReady) {
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
       setFetched(null);
       setFetchError(null);
       return;
     }
     const cached = cloudModelCache.get(cacheKey);
     if (cached) {
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
       setFetched(cached);
       setFetchError(null);
       return;
     }
     // Debounce: the key/address inputs update the store per keystroke.
-    let controller: AbortController | null = null;
     const timer = window.setTimeout(() => {
-      controller = new AbortController();
+      activeAbortRef.current?.abort();
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
       void load(controller.signal);
     }, 600);
     return () => {
       window.clearTimeout(timer);
-      controller?.abort();
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
     };
     // `load` closes over the same connection fields listed below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -887,7 +914,7 @@ export function ModelSelect({
 
   const groups = buildModelGroups(allModels, filter, detailById, hasDetailMeta);
   let main = groups.main;
-  let unknown = groups.unknown;
+  const unknown = groups.unknown;
   // Keep the current selection visible even when the filters hide it.
   if (value.trim() !== "" && allModels.includes(value) && !main.includes(value)) {
     main = [value, ...main];
@@ -896,6 +923,8 @@ export function ModelSelect({
   const search = query.trim().toLowerCase();
   const mainMatches = search ? main.filter((name) => name.toLowerCase().includes(search)) : main;
   const otherMatches = search ? unknown.filter((name) => name.toLowerCase().includes(search)) : unknown;
+  const othersExpanded = showOthers || (Boolean(search) && otherMatches.length > 0);
+  const selectableModels = othersExpanded ? [...mainMatches, ...otherMatches] : mainMatches;
   const totalVisible = main.length + unknown.length;
   const valueKnown = allModels.includes(value);
   const showCustomInput = custom || (value.trim() !== "" && !valueKnown);
@@ -904,7 +933,9 @@ export function ModelSelect({
     if (source === "cloud") {
       if (!cloudReady) return;
       cloudModelCache.delete(cacheKey);
+      activeAbortRef.current?.abort();
       const controller = new AbortController();
+      activeAbortRef.current = controller;
       void load(controller.signal);
       return;
     }
@@ -987,7 +1018,10 @@ export function ModelSelect({
               open={open}
               onOpenChange={(next) => {
                 setOpen(next);
-                if (!next) setQuery("");
+                if (!next) {
+                  setQuery("");
+                  setActiveIndex(-1);
+                }
               }}
             >
               <PopoverTrigger asChild>
@@ -1021,7 +1055,37 @@ export function ModelSelect({
                     <Input
                       ref={searchRef}
                       value={query}
-                      onChange={(event) => setQuery(event.target.value)}
+                      onChange={(event) => {
+                        setQuery(event.target.value);
+                        setActiveIndex(0);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === "ArrowDown") {
+                          if (selectableModels.length === 0) return;
+                          event.preventDefault();
+                          setActiveIndex((current) =>
+                            current < selectableModels.length - 1 ? current + 1 : 0,
+                          );
+                        } else if (event.key === "ArrowUp") {
+                          if (selectableModels.length === 0) return;
+                          event.preventDefault();
+                          setActiveIndex((current) =>
+                            current > 0 ? current - 1 : selectableModels.length - 1,
+                          );
+                        } else if (event.key === "Enter") {
+                          const target =
+                            activeIndex >= 0 && activeIndex < selectableModels.length
+                              ? selectableModels[activeIndex]
+                              : selectableModels.length === 1
+                                ? selectableModels[0]
+                                : null;
+                          if (!target) return;
+                          event.preventDefault();
+                          setCustom(false);
+                          onChange(target);
+                          setOpen(false);
+                        }
+                      }}
                       placeholder="Search models…"
                       aria-label={`Search ${label}`}
                       spellCheck={false}
@@ -1036,7 +1100,7 @@ export function ModelSelect({
                     way to reach them. */}
                 <div className="max-h-60 overflow-y-auto overscroll-contain">
                   <div className="p-1">
-                    {mainMatches.length === 0 && unknown.length === 0 ? (
+                    {mainMatches.length === 0 && otherMatches.length === 0 ? (
                       <p className="px-2 py-3 text-center text-[11px] text-muted-foreground">
                         {search
                           ? `No models match “${query.trim()}”.`
@@ -1046,7 +1110,7 @@ export function ModelSelect({
                       <>
                         {mainMatches.length > 0 ? (
                           <div role="listbox" aria-label={label}>
-                            {mainMatches.map((model) => (
+                            {mainMatches.map((model, idx) => (
                               <Button
                                 key={model}
                                 type="button"
@@ -1060,7 +1124,7 @@ export function ModelSelect({
                                 }}
                                 className={cn(
                                   "h-auto w-full justify-between gap-2 rounded-sm px-2 py-1.5 text-left text-xs font-normal focus-visible:bg-accent focus-visible:text-accent-foreground focus-visible:ring-0",
-                                  model === value && "bg-accent/60",
+                                  (model === value || idx === activeIndex) && "bg-accent/60",
                                 )}
                               >
                                 <span className="truncate">{model}</span>
@@ -1071,32 +1135,35 @@ export function ModelSelect({
                             ))}
                           </div>
                         ) : null}
-                        {unknown.length > 0 ? (
+                        {otherMatches.length > 0 ? (
                           <>
                             <Button
                               type="button"
                               variant="ghost"
                               onClick={() => setShowOthers((current) => !current)}
-                              aria-expanded={showOthers}
-                              aria-label={`Other models (${unknown.length})`}
+                              aria-expanded={othersExpanded}
+                              aria-label={`Other models (${search ? otherMatches.length : unknown.length})`}
                               className="mt-1 h-auto w-full justify-between gap-2 rounded-sm border-t border-border px-2 py-1.5 text-left text-xs font-normal text-muted-foreground focus-visible:bg-accent focus-visible:text-accent-foreground focus-visible:ring-0"
                             >
-                              <span>Other models ({unknown.length})</span>
+                              <span>
+                                Other models ({search ? otherMatches.length : unknown.length})
+                              </span>
                               <ChevronDownIcon
                                 className={cn(
                                   "size-3.5 transition-transform",
-                                  showOthers && "rotate-180",
+                                  othersExpanded && "rotate-180",
                                 )}
                               />
                             </Button>
-                            {showOthers ? (
+                            {othersExpanded ? (
                               <div
                                 role="listbox"
                                 aria-label={`Other models for ${label}`}
                                 className="pt-1"
                               >
-                                {otherMatches.length > 0 ? (
-                                  otherMatches.map((model) => (
+                                {otherMatches.map((model, idx) => {
+                                  const flatIndex = mainMatches.length + idx;
+                                  return (
                                     <Button
                                       key={model}
                                       type="button"
@@ -1110,7 +1177,8 @@ export function ModelSelect({
                                       }}
                                       className={cn(
                                         "h-auto w-full justify-between gap-2 rounded-sm px-2 py-1.5 text-left text-xs font-normal focus-visible:bg-accent focus-visible:text-accent-foreground focus-visible:ring-0",
-                                        model === value && "bg-accent/60",
+                                        (model === value || flatIndex === activeIndex) &&
+                                          "bg-accent/60",
                                       )}
                                     >
                                       <span className="truncate">{model}</span>
@@ -1118,12 +1186,8 @@ export function ModelSelect({
                                         <CheckIcon className="size-3.5 shrink-0" />
                                       ) : null}
                                     </Button>
-                                  ))
-                                ) : (
-                                  <p className="px-2 py-1.5 text-center text-[11px] text-muted-foreground">
-                                    No other models match “{query.trim()}”.
-                                  </p>
-                                )}
+                                  );
+                                })}
                               </div>
                             ) : null}
                           </>

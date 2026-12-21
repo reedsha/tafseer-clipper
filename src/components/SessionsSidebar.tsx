@@ -63,7 +63,7 @@ function activityOf(item: RecentProject): number {
 const STEP_COUNT = 4;
 
 export function SessionsSidebar() {
-  const project = useProjectStore((state) => state.project);
+  const activeProjectId = useProjectStore((state) => state.project?.id ?? null);
   const recentProjects = useProjectStore((state) => state.recentProjects);
   const autosavedAt = useProjectStore((state) => state.autosavedAt);
   const lastAutosaveError = useProjectStore(
@@ -75,6 +75,7 @@ export function SessionsSidebar() {
   const createProject = useProjectStore((state) => state.createProject);
   const sidebarCollapsed = useUiStore((state) => state.sidebarCollapsed);
   const toggleSidebar = useUiStore((state) => state.toggleSidebar);
+  const closeConfig = useUiStore((state) => state.closeConfig);
 
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
@@ -95,7 +96,8 @@ export function SessionsSidebar() {
   }, [renamingId]);
 
   async function handleResume(item: RecentProject) {
-    if (item.id === project?.id) return;
+    if (item.id === activeProjectId) return;
+    closeConfig();
     const resumed = await resumeRecent(item.id);
     if (resumed) {
       toast.success("Session resumed", {
@@ -118,6 +120,7 @@ export function SessionsSidebar() {
     try {
       const opened = await openProjectFile();
       if (!opened) return;
+      closeConfig();
       useProjectStore
         .getState()
         .openProject(opened.project, { transcriptStatus: opened.transcriptStatus });
@@ -162,7 +165,10 @@ export function SessionsSidebar() {
             size="icon-xs"
             aria-label={L("New session")}
             title={L("New session")}
-            onClick={() => createProject()}
+            onClick={() => {
+              closeConfig();
+              createProject();
+            }}
           >
             <Plus className="size-3.5" />
           </Button>
@@ -195,7 +201,7 @@ export function SessionsSidebar() {
         ) : (
           <ul className="space-y-1">
             {orderedProjects.map((item) => {
-              const active = item.id === project?.id;
+              const active = item.id === activeProjectId;
               const duration =
                 typeof item.duration === "number" && item.duration > 0
                   ? formatLectureDuration(item.duration)
@@ -357,7 +363,7 @@ export function SessionsSidebar() {
         >
           {lastAutosaveError
             ? L("Auto-save failed — changes are at risk")
-            : project
+            : activeProjectId
               ? `Auto-saved ${autosavedAt ? relativeTime(autosavedAt) : "…"}`
               : L("Auto-save is on")}
         </p>
