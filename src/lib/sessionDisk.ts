@@ -78,8 +78,17 @@ export class SessionDisk {
   private readonly companions = new Map<string, SessionCompanions | null>();
   /** Content key of the last transcript written or read by this process, per session. */
   private readonly transcriptKeys = new Map<string, string>();
-  /** Content key of the last gate written by this process, per session. */
+  /** Content key of the last gate written or read by this process, per session. */
   private readonly gateKeys = new Map<string, string>();
+  /** Sessions loaded from `.bak` so the next write does not clobber the good backup. */
+  private readonly recoveredFromBackup = new Set<string>();
+  /** Reference-keyed memo so unchanged transcripts skip re-serialization on every save. */
+  private readonly transcriptRefKeys = new WeakMap<
+    NonNullable<ProjectData["transcript"]>,
+    { transcriptId: string | null; key: string }
+  >();
+  /** Bounded LRU cache (max 32) of serialized transcript content keys by session id. */
+  private readonly maxCachedKeys = 32;
 
   constructor(fs: SessionFs, root: string) {
     this.fs = fs;
@@ -142,17 +151,34 @@ export class SessionDisk {
 
     let companions = this.companions.get(id) ?? null;
     if (project.transcript) {
-      const serialized = serializeTranscript(project.transcript, project.transcriptId);
-      const transcriptKey = `${serialized.peakCount}\n${serialized.text}`;
-      const desired: SessionCompanions = {
-        transcriptId: project.transcriptId,
-        peakCount: serialized.peakCount,
-      };
-      if (this.transcriptKeys.get(id) !== transcriptKey || !sameCompanions(companions, desired)) {
-        await this.fs.writeBytes(this.peaksPath(id), serialized.peaks);
-        await this.fs.writeText(this.transcriptPath(id), serialized.text, false);
-        this.transcriptKeys.set(id, transcriptKey);
-        companions = desired;
+      const refMemo = this.transcriptRefKeys.get(project.transcript);
+      const cachedKey = this.transcriptKeys.get(id);
+      if (
+        refMemo &&
+        refMemo.transcriptId === project.transcriptId &&
+        cachedKey === refMemo.key &&
+        companions?.transcriptId === project.transcriptId
+      ) {
+        // Fast path: same TranscriptData reference already written to disk.
+        this.transcriptKeys.delete(id);
+        this.transcriptKeys.set(id, cachedKey);
+      } else {
+        const serialized = serializeTranscript(project.transcript, project.transcriptId);
+        const transcriptKey = `${serialized.peakCount}\n${serialized.text}`;
+        const desired: SessionCompanions = {
+          transcriptId: project.transcriptId,
+          peakCount: serialized.peakCount,
+        };
+        if (cachedKey !== transcriptKey || !sameCompanions(companions, desired)) {
+          await this.fs.writeBytes(this.peaksPath(id), serialized.peaks);
+          await this.fs.writeText(this.transcriptPath(id), serialized.text, false);
+          this.setTranscriptKey(id, transcriptKey);
+          companions = desired;
+        }
+        this.transcriptRefKeys.set(project.transcript, {
+          transcriptId: project.transcriptId,
+          key: transcriptKey,
+        });
       }
     } else if (project.transcriptId === null) {
       companions = null;
@@ -160,7 +186,10 @@ export class SessionDisk {
     } else if (companions?.transcriptId !== project.transcriptId) {
       // Preserve companion pointers when saving a gate whose transcript file is
       // missing on disk, so reopening still surfaces the missing-transcript notice.
-      const onDisk = (await this.tryParseGate(this.gatePath(id)))?.companions ?? null;
+      const onDisk =
+        (await this.tryParseGate(this.gatePath(id)))?.companions ??
+        (await this.tryParseGate(this.backupPath(id)))?.companions ??
+        null;
       companions =
         onDisk?.transcriptId === project.transcriptId
           ? onDisk
@@ -169,10 +198,22 @@ export class SessionDisk {
 
     const { text, key } = serializeGate(project, companions, new Date().toISOString());
     if (this.gateKeys.get(id) === key) return "unchanged";
-    await this.fs.writeText(this.gatePath(id), text, true);
+    const keepBackup = !this.recoveredFromBackup.has(id);
+    await this.fs.writeText(this.gatePath(id), text, keepBackup);
+    this.recoveredFromBackup.delete(id);
     this.gateKeys.set(id, key);
     this.companions.set(id, companions);
     return "written";
+  }
+
+  private setTranscriptKey(id: string, key: string): void {
+    this.transcriptKeys.delete(id);
+    this.transcriptKeys.set(id, key);
+    while (this.transcriptKeys.size > this.maxCachedKeys) {
+      const oldest = this.transcriptKeys.keys().next().value;
+      if (oldest === undefined) break;
+      this.transcriptKeys.delete(oldest);
+    }
   }
 
   /**
@@ -192,12 +233,25 @@ export class SessionDisk {
       // The backup may describe companion files written after it, so the
       // pairing is re-checked on the next write instead of trusted.
       this.companions.set(id, source === "gate" ? parsed.companions : null);
+      if (source === "gate") {
+        this.recoveredFromBackup.delete(id);
+        const { key: gateKey } = serializeGate(attached.project, parsed.companions, "");
+        this.gateKeys.set(id, gateKey);
+      } else {
+        this.recoveredFromBackup.add(id);
+        this.gateKeys.delete(id);
+      }
       if (source === "gate" && attached.status === "attached" && attached.project.transcript) {
         const serialized = serializeTranscript(
           attached.project.transcript,
           attached.project.transcriptId,
         );
-        this.transcriptKeys.set(id, `${serialized.peakCount}\n${serialized.text}`);
+        const transcriptKey = `${serialized.peakCount}\n${serialized.text}`;
+        this.setTranscriptKey(id, transcriptKey);
+        this.transcriptRefKeys.set(attached.project.transcript, {
+          transcriptId: attached.project.transcriptId,
+          key: transcriptKey,
+        });
       } else {
         this.transcriptKeys.delete(id);
       }
@@ -206,13 +260,19 @@ export class SessionDisk {
     return null;
   }
 
-  /** Gate only, without the transcript. Used by scans and migration checks. */
+  /** Gate only, without the transcript. Used by scans, merges and migration checks. */
   async readGateProject(id: string): Promise<ProjectData | null> {
-    return (
-      (await this.tryParseGate(this.gatePath(id)))?.project ??
-      (await this.tryParseGate(this.backupPath(id)))?.project ??
-      null
-    );
+    const primary = await this.tryParseGate(this.gatePath(id));
+    if (primary) {
+      this.recoveredFromBackup.delete(id);
+      return primary.project;
+    }
+    const backup = await this.tryParseGate(this.backupPath(id));
+    if (backup) {
+      this.recoveredFromBackup.add(id);
+      return backup.project;
+    }
+    return null;
   }
 
   /** Move a session folder into trash and stamp its deletion time. */
@@ -226,6 +286,7 @@ export class SessionDisk {
     this.companions.delete(id);
     this.transcriptKeys.delete(id);
     this.gateKeys.delete(id);
+    this.recoveredFromBackup.delete(id);
     try {
       const marker = serializeTrashMarker(id, name, now);
       await this.fs.writeText(joinPath(to, TRASH_MARKER_FILE_NAME), marker, false);

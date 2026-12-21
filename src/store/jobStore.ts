@@ -123,11 +123,13 @@ export const useJobStore = create<JobState>()((set, get) => ({
   jobs: [],
 
   startTask: (input) => {
-    // Starting the same kind again for the same session supersedes the old run.
+    // Starting the same kind again for the same session (and clip, for verify)
+    // supersedes the old run without cancelling sibling clip verifications.
     const existing = get().jobs.find(
       (job) =>
         job.kind === input.kind &&
         job.projectId === input.projectId &&
+        (input.kind !== "verify" || job.clipId === input.clipId) &&
         job.status === "running",
     );
     if (existing) get().cancelJob(existing.id);
@@ -141,8 +143,8 @@ export const useJobStore = create<JobState>()((set, get) => ({
         jobs: state.jobs.map((job) => (job.id === id ? { ...job, ...patch } : job)),
       }));
 
-    set((state) => ({
-      jobs: [
+    set((state) => {
+      const next: TaskJob[] = [
         {
           id,
           kind: input.kind,
@@ -157,8 +159,13 @@ export const useJobStore = create<JobState>()((set, get) => ({
           progress: null,
         },
         ...state.jobs,
-      ].slice(0, MAX_JOBS),
-    }));
+      ];
+      // Always retain running jobs; only trim finished history past MAX_JOBS.
+      const running = next.filter((job) => job.status === "running");
+      const finished = next.filter((job) => job.status !== "running");
+      const keepFinished = Math.max(0, MAX_JOBS - running.length);
+      return { jobs: [...running, ...finished.slice(0, keepFinished)] };
+    });
 
     const hooks: TaskHooks = {
       setProgress: (done, total) => update({ progress: { done, total } }),
@@ -225,9 +232,17 @@ export const useJobStore = create<JobState>()((set, get) => ({
   },
 
   cancelAll: () => {
-    for (const job of get().jobs) {
-      if (job.status === "running") get().cancelJob(job.id);
+    for (const [, controller] of [...controllers]) {
+      controller.abort();
     }
+    controllers.clear();
+    set((state) => ({
+      jobs: state.jobs.map((job) =>
+        job.status === "running"
+          ? { ...job, status: "cancelled", endedAt: Date.now(), stageLabel: null }
+          : job,
+      ),
+    }));
   },
 
   clearFinished: () =>

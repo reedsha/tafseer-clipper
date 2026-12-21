@@ -128,6 +128,15 @@ export function useUpdaterStatus(): UpdaterStatus {
  */
 let pendingUpdate: UpdateHandle | null = null;
 
+function releasePendingUpdate(except?: UpdateHandle | null): void {
+  const previous = pendingUpdate;
+  if (!previous || previous === except) return;
+  pendingUpdate = null;
+  void previous.close().catch(() => {
+    /* Resource already closed by the shell. */
+  });
+}
+
 /** The update staged by the last successful `checkForUpdates()` call. */
 export function getPendingUpdate(): UpdateHandle | null {
   return pendingUpdate;
@@ -201,7 +210,7 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
     const { check } = await import("@tauri-apps/plugin-updater");
     const update = await check();
     if (!update) {
-      pendingUpdate = null;
+      releasePendingUpdate();
       publish({
         phase: "up-to-date",
         version: null,
@@ -219,6 +228,7 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
       };
     }
 
+    releasePendingUpdate(update);
     pendingUpdate = update;
     const notes = update.body?.trim() ? update.body.trim() : null;
     publish({
@@ -238,7 +248,7 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
       update,
     };
   } catch (error) {
-    pendingUpdate = null;
+    releasePendingUpdate();
     const message = describeCheckError(error);
     publish({
       phase: "error",
@@ -310,7 +320,7 @@ export async function downloadAndInstall(
       onProgress?.({ downloaded, total, fraction: 1 });
     });
 
-    pendingUpdate = null;
+    releasePendingUpdate();
     publish({ phase: "installing", progress: 1, checkedAt: Date.now() });
     return { ok: true };
   } catch (error) {

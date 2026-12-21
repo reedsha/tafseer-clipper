@@ -164,13 +164,16 @@ export function accelerationProgressLabel(current: AccelerationPackState): strin
 /* Tauri commands                                                             */
 /* -------------------------------------------------------------------------- */
 
+let statusInFlight: Promise<AccelerationPackStatus | null> | null = null;
+let downloadInFlight: Promise<AccelerationDownloadResult> | null = null;
+
 /**
  * Ask the shell whether the acceleration pack is installed.
  *
  * Never throws: returns `null` when the app runs in a browser or the command
  * fails (the snapshot carries the message for the UI).
  */
-export async function getAccelerationStatus(): Promise<AccelerationPackStatus | null> {
+export function getAccelerationStatus(): Promise<AccelerationPackStatus | null> {
   if (!isTauriRuntime()) {
     publish({
       phase: "unsupported",
@@ -179,32 +182,38 @@ export async function getAccelerationStatus(): Promise<AccelerationPackStatus | 
       message: UNSUPPORTED_MESSAGE,
       checkedAt: Date.now(),
     });
-    return null;
+    return Promise.resolve(null);
   }
+  if (statusInFlight) return statusInFlight;
 
   publish({ phase: "checking", message: null });
-  try {
-    const status = normalizePackStatus(await invoke("acceleration_status"));
-    publish({
-      phase: status.installed ? "installed" : "missing",
-      status,
-      progress: null,
-      downloadedBytes: status.installed ? status.size_bytes : 0,
-      totalBytes: status.installed ? status.size_bytes : 0,
-      message: null,
-      checkedAt: Date.now(),
-    });
-    return status;
-  } catch (error) {
-    publish({
-      phase: "error",
-      status: null,
-      progress: null,
-      message: describeError(error),
-      checkedAt: Date.now(),
-    });
-    return null;
-  }
+  statusInFlight = (async () => {
+    try {
+      const status = normalizePackStatus(await invoke("acceleration_status"));
+      publish({
+        phase: status.installed ? "installed" : "missing",
+        status,
+        progress: null,
+        downloadedBytes: status.installed ? status.size_bytes : 0,
+        totalBytes: status.installed ? status.size_bytes : 0,
+        message: null,
+        checkedAt: Date.now(),
+      });
+      return status;
+    } catch (error) {
+      publish({
+        phase: "error",
+        status: null,
+        progress: null,
+        message: describeError(error),
+        checkedAt: Date.now(),
+      });
+      return null;
+    } finally {
+      statusInFlight = null;
+    }
+  })();
+  return statusInFlight;
 }
 
 export type AccelerationDownloadResult =
@@ -218,6 +227,7 @@ let statusRequested = false;
  * Step 1 callout mount the panel, so the invoke is deduplicated here.
  */
 export async function ensureAccelerationStatusLoaded(): Promise<AccelerationPackStatus | null> {
+  if (statusInFlight) return statusInFlight;
   if (statusRequested) return state.status;
   statusRequested = true;
   return getAccelerationStatus();
@@ -231,12 +241,13 @@ export async function ensureAccelerationStatusLoaded(): Promise<AccelerationPack
  * numbers. The CPU path keeps working during and after the download. Never
  * throws.
  */
-export async function downloadAccelerationPack(): Promise<AccelerationDownloadResult> {
+export function downloadAccelerationPack(): Promise<AccelerationDownloadResult> {
   if (!isTauriRuntime()) {
     const message = UNSUPPORTED_MESSAGE;
     publish({ phase: "unsupported", message, checkedAt: Date.now() });
-    return { error: message };
+    return Promise.resolve({ error: message });
   }
+  if (downloadInFlight) return downloadInFlight;
 
   publish({
     phase: "downloading",
@@ -246,43 +257,47 @@ export async function downloadAccelerationPack(): Promise<AccelerationDownloadRe
     message: null,
   });
 
-  let unlisten: (() => void) | null = null;
-  try {
-    unlisten = await listen<AccelerationProgress>("acceleration-progress", (event) => {
-      const payload = event.payload;
-      if (!payload || typeof payload !== "object") return;
-      // The shell reports whole-pack byte counts; file_index/file_count are for
-      // the "file 2 of 5" detail line.
-      const total = Number.isFinite(payload.total_bytes) ? payload.total_bytes : 0;
-      const done = Number.isFinite(payload.downloaded_bytes) ? payload.downloaded_bytes : 0;
-      publish({
-        phase: payload.phase === "installed" ? "installed" : "downloading",
-        progress: payload,
-        downloadedBytes: Math.max(0, done),
-        totalBytes: total > 0 ? total : state.totalBytes,
+  downloadInFlight = (async () => {
+    let unlisten: (() => void) | null = null;
+    try {
+      unlisten = await listen<AccelerationProgress>("acceleration-progress", (event) => {
+        const payload = event.payload;
+        if (!payload || typeof payload !== "object") return;
+        // The shell reports whole-pack byte counts; file_index/file_count are for
+        // the "file 2 of 5" detail line.
+        const total = Number.isFinite(payload.total_bytes) ? payload.total_bytes : 0;
+        const done = Number.isFinite(payload.downloaded_bytes) ? payload.downloaded_bytes : 0;
+        publish({
+          phase: payload.phase === "installed" ? "installed" : "downloading",
+          progress: payload,
+          downloadedBytes: Math.max(0, done),
+          totalBytes: total > 0 ? total : state.totalBytes,
+        });
       });
-    });
 
-    const status = normalizePackStatus(
-      await invoke("download_acceleration_pack", { manifestUrl: MANIFEST_URL }),
-    );
-    publish({
-      phase: "installed",
-      status,
-      progress: null,
-      downloadedBytes: status.size_bytes,
-      totalBytes: status.size_bytes,
-      message: null,
-      checkedAt: Date.now(),
-    });
-    return { ok: true, status };
-  } catch (error) {
-    const message = describeError(error);
-    publish({ phase: "error", message, progress: null, checkedAt: Date.now() });
-    return { error: message };
-  } finally {
-    unlisten?.();
-  }
+      const status = normalizePackStatus(
+        await invoke("download_acceleration_pack", { manifestUrl: MANIFEST_URL }),
+      );
+      publish({
+        phase: "installed",
+        status,
+        progress: null,
+        downloadedBytes: status.size_bytes,
+        totalBytes: status.size_bytes,
+        message: null,
+        checkedAt: Date.now(),
+      });
+      return { ok: true as const, status };
+    } catch (error) {
+      const message = describeError(error);
+      publish({ phase: "error", message, progress: null, checkedAt: Date.now() });
+      return { error: message };
+    } finally {
+      unlisten?.();
+      downloadInFlight = null;
+    }
+  })();
+  return downloadInFlight;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -318,7 +333,7 @@ export interface AccelerationSummary {
 const UNKNOWN_SUMMARY: AccelerationSummary = {
   state: "unknown",
   label: "Acceleration unknown",
-  description: "Start the sidecar to detect GPU support. CPU transcription and encoding always work.",
+  description: "Start the engine to detect GPU support. CPU transcription and encoding always work.",
   transcription: "cpu",
   encoding: "cpu",
   gpuDetected: false,

@@ -26,6 +26,8 @@ import { DEFAULT_INSERT_RECT, MIN_INSERT_RECT_DIM } from "./insertTiming";
 import { normalizeOutputDir } from "./filenameTemplate";
 import { MIN_RENDERABLE_CLIP_SECONDS } from "./clipMath";
 import { defaultProjectConfig, normalizeProjectConfig } from "./projectConfig";
+import { isSafeSessionId } from "./sessionLayout";
+import { isTauriRuntime } from "./media";
 
 export { MIN_RENDERABLE_CLIP_SECONDS };
 
@@ -154,6 +156,7 @@ function normalizeInserts(value: unknown): MediaInsert[] {
     // The browser build has no session folder and no other option, so it keeps
     // them for the length of the session.
     if (!kind || !path) return;
+    if (/^https?:/i.test(path)) return;
     if (/^(blob:|data:)/i.test(path) && isDesktopRuntime()) return;
     let start = Math.max(0, num(raw.start, 0));
     let end = Math.max(0, num(raw.end, start));
@@ -395,16 +398,21 @@ function normalizeProject(raw: unknown): ProjectData {
   const renders = normalizeRenders(project.renders);
   const view = normalizeClipViews(project.view);
 
+  const rawSourcePath = strOrNull(project.sourcePath);
+  const safeSourcePath = rawSourcePath && !/^https?:/i.test(rawSourcePath) ? rawSourcePath : null;
+  const rawId = str(project.id);
+  const safeId = rawId && isSafeSessionId(rawId) ? rawId : crypto.randomUUID();
+
   return {
     schemaVersion: 1,
-    id: str(project.id) || crypto.randomUUID(),
+    id: safeId,
     name: str(project.name, "Untitled session"),
     ...(project.mode === "subtitle-only"
       ? { mode: "subtitle-only" as const }
       : project.mode === "lecture"
         ? { mode: "lecture" as const }
         : {}),
-    sourcePath: strOrNull(project.sourcePath),
+    sourcePath: safeSourcePath,
     sourceFileName: strOrNull(project.sourceFileName),
     // Additive field: absent in every project saved before it existed.
     ...(typeof project.sourceSize === "number" && Number.isFinite(project.sourceSize)
@@ -699,6 +707,21 @@ export interface OpenedProject {
   transcriptStatus: "none" | "attached" | "missing" | "mismatch";
 }
 
+function prepareExternalProject(project: ProjectData): ProjectData {
+  // External `.tafseer` files may come from another machine or collide with a
+  // managed session id — mint a fresh id if invalid/colliding and clear foreign outputDir.
+  const existingIds = new Set(listAutosavedProjectIds());
+  const needsFreshId = !isSafeSessionId(project.id) || existingIds.has(project.id);
+  return {
+    ...project,
+    id: needsFreshId ? crypto.randomUUID() : project.id,
+    export: {
+      ...project.export,
+      outputDir: null,
+    },
+  };
+}
+
 /** Open a `.tafseer` file from disk. Returns `null` when the picker is dismissed. */
 export async function openProjectFile(): Promise<OpenedProject | null> {
   if (isDesktopRuntime()) {
@@ -715,7 +738,7 @@ export async function openProjectFile(): Promise<OpenedProject | null> {
     if (!path) return null;
     const text = await readTextFile(path);
     return {
-      project: parseProjectFile(text),
+      project: prepareExternalProject(parseProjectFile(text)),
       transcriptStatus: gateWithoutCompanions(text) ? "missing" : "none",
     };
   }
@@ -732,7 +755,7 @@ export async function openProjectFile(): Promise<OpenedProject | null> {
       const file = await handle.getFile();
       const text = await file.text();
       return {
-        project: parseProjectFile(text),
+        project: prepareExternalProject(parseProjectFile(text)),
         transcriptStatus: gateWithoutCompanions(text) ? "missing" : "none",
       };
     } catch (error) {
@@ -745,7 +768,7 @@ export async function openProjectFile(): Promise<OpenedProject | null> {
   if (!file) return null;
   const text = await file.text();
   return {
-    project: parseProjectFile(text),
+    project: prepareExternalProject(parseProjectFile(text)),
     transcriptStatus: gateWithoutCompanions(text) ? "missing" : "none",
   };
 }
@@ -764,32 +787,42 @@ export function writeAutosave(project: ProjectData): boolean {
   // In the desktop runtime sessions live in the session store (see
   // projectStorage.ts); this journal is the browser-only fallback.
   if (isDesktopRuntime()) return true;
+  const payload = serializeProject({ ...project, updatedAt: Date.now() }, false);
   try {
-    localStorage.setItem(
-      autosaveKey(project.id),
-      serializeProject({ ...project, updatedAt: Date.now() }),
-    );
+    localStorage.setItem(autosaveKey(project.id), payload);
     return true;
   } catch (error) {
-    // Browser fallback: evict oldest full-project payloads on quota exhaustion.
+    // Browser fallback: evict oldest entries by `updatedAt` on quota exhaustion.
     if (error instanceof DOMException && error.name === "QuotaExceededError") {
       try {
-        const keys: string[] = [];
+        const entries: Array<{ key: string; updatedAt: number }> = [];
         for (let i = 0; i < localStorage.length; i += 1) {
           const key = localStorage.key(i);
-          if (key?.startsWith(AUTOSAVE_PREFIX)) keys.push(key);
+          if (!key?.startsWith(AUTOSAVE_PREFIX) || key === autosaveKey(project.id)) continue;
+          let updatedAt = 0;
+          try {
+            const parsed = JSON.parse(localStorage.getItem(key) ?? "null") as {
+              project?: { updatedAt?: unknown };
+            } | null;
+            if (typeof parsed?.project?.updatedAt === "number") {
+              updatedAt = parsed.project.updatedAt;
+            }
+          } catch {
+            /* Unparseable entry is evicted first. */
+          }
+          entries.push({ key, updatedAt });
         }
-        // Keep at most 3 full projects: drop the oldest by key order heuristic.
-        keys.sort();
-        while (keys.length > 3) {
-          const oldest = keys.shift();
-          if (oldest) localStorage.removeItem(oldest);
+        entries.sort((a, b) => a.updatedAt - b.updatedAt);
+        for (const entry of entries) {
+          localStorage.removeItem(entry.key);
+          try {
+            localStorage.setItem(autosaveKey(project.id), payload);
+            return true;
+          } catch {
+            /* Keep evicting older entries until the save fits. */
+          }
         }
-        localStorage.setItem(
-          autosaveKey(project.id),
-          serializeProject({ ...project, updatedAt: Date.now() }),
-        );
-        return true;
+        return false;
       } catch {
         return false;
       }
@@ -839,6 +872,6 @@ export function listAutosavedProjectIds(): string[] {
  * keep the localStorage journal instead.
  */
 export function isDesktopRuntime(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  return isTauriRuntime();
 }
 

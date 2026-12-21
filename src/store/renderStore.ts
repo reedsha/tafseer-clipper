@@ -80,7 +80,7 @@ export const IDLE_RENDER_JOB: RenderJobState = {
  * unknown, so the UI must leave the "running" state instead of hanging.
  */
 const STREAM_INTERRUPTED_MESSAGE =
-  "The render stopped before it finished. Render the batch again; if it keeps happening, copy diagnostics from Settings → Main.";
+  "The render stopped before it finished. Render the batch again; if it keeps happening, copy diagnostics from Settings → Engine & diagnostics.";
 const STREAM_INTERRUPTED_CLIP_DETAIL =
   "The render stream closed before this clip reported completion.";
 
@@ -212,12 +212,20 @@ interface RenderState {
   cancelRender: () => void;
 }
 
-export const useRenderStore = create<RenderState>()((set) => ({
+export const useRenderStore = create<RenderState>()((set, get) => ({
   job: IDLE_RENDER_JOB,
 
   startRender: async () => {
     const current = useProjectStore.getState().project;
     if (!current) return;
+
+    const activeJob = get().job;
+    if (activeJob.status === "running" && activeJob.projectId && activeJob.projectId !== current.id) {
+      toast.error("Another session is rendering", {
+        description: "Wait for it to finish or cancel it from Running tasks before starting a new batch.",
+      });
+      return;
+    }
 
     const allApproved = current.clips.filter((clip) => clip.approved);
     if (allApproved.length === 0) {
@@ -332,11 +340,19 @@ export const useRenderStore = create<RenderState>()((set) => ({
       };
     }));
 
-    // The seeded cues are written back through the store, so the session
-    // keeps the subtitles it just exported instead of rebuilding them on
-    // every render (audit B7).
+    // The seeded cues are written back through the store if this session is
+    // still open (or merged onto disk otherwise), so exported subtitles stay
+    // persisted instead of rebuilding on every render (audit B7).
     if (Object.keys(seededTracks).length > 0) {
-      useProjectStore.getState().setSubtitlesBatch(seededTracks);
+      const storeNow = useProjectStore.getState();
+      if (storeNow.project?.id === current.id) {
+        storeNow.setSubtitlesBatch(seededTracks);
+      } else {
+        projectStorage.mergeInto(current.id, (state) => ({
+          ...state,
+          subtitles: { ...state.subtitles, ...seededTracks },
+        }));
+      }
     }
 
     const outputDir =
@@ -463,7 +479,7 @@ export const useRenderStore = create<RenderState>()((set) => ({
           return {
             job: {
               ...state.job,
-              overall: event.progress,
+              overall: event.progress ?? state.job.overall,
               elapsed: event.elapsed ?? state.job.elapsed,
               clips,
               // Derived from the updated list: a `+ 1` double-counted because
@@ -578,7 +594,7 @@ export const useRenderStore = create<RenderState>()((set) => ({
         if (!stream.completed) {
           set((state) => {
             const clips = state.job.clips.map((clip): ClipJob =>
-              clip.status === "rendering"
+              clip.status === "rendering" || clip.status === "queued"
                 ? { ...clip, status: "error", detail: STREAM_INTERRUPTED_CLIP_DETAIL }
                 : clip,
             );
@@ -603,7 +619,23 @@ export const useRenderStore = create<RenderState>()((set) => ({
           return;
         }
         const message = error instanceof Error ? error.message : String(error);
-        set((state) => ({ job: { ...state.job, status: "error", message } }));
+        set((state) => {
+          const clips = state.job.clips.map((clip): ClipJob =>
+            clip.status === "rendering" || clip.status === "queued"
+              ? { ...clip, status: "error", detail: message }
+              : clip,
+          );
+          return {
+            job: {
+              ...state.job,
+              status: "error",
+              message,
+              clips,
+              rendered: clips.filter((clip) => clip.status === "done").length,
+              failed: clips.filter((clip) => clip.status === "error").length,
+            },
+          };
+        });
         toast.error("Render failed", { description: message });
       } finally {
         if (activeAbort === controller) activeAbort = null;

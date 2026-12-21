@@ -14,6 +14,11 @@ declare global {
      */
     __TAFSEER_SIDECAR_URL__?: string;
     /**
+     * Per-launch loopback auth token injected by the Tauri shell. Absent in
+     * browser / dev builds where `TAFSEER_AUTH_TOKEN` is unset.
+     */
+    __TAFSEER_SIDECAR_TOKEN__?: string;
+    /**
      * True while the desktop shell is still waiting for `backend.exe` to
      * announce its ephemeral port (`TAFSEER_SIDECAR_READY`). Absent in browser
      * builds.
@@ -26,7 +31,36 @@ declare global {
 const DEFAULT_SIDECAR_URL = "http://127.0.0.1:8008";
 
 let runtimeSidecarUrl: string | null = null;
+let runtimeSidecarToken: string | null = null;
 let runtimeBootPending: boolean | null = null;
+
+function normalizeSidecarToken(candidate: unknown): string | null {
+  if (typeof candidate !== "string") return null;
+  const trimmed = candidate.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function setSidecarToken(token: string | null): void {
+  const normalized = normalizeSidecarToken(token);
+  runtimeSidecarToken = normalized;
+  if (typeof window !== "undefined") {
+    if (normalized) window.__TAFSEER_SIDECAR_TOKEN__ = normalized;
+    else delete window.__TAFSEER_SIDECAR_TOKEN__;
+  }
+}
+
+function getSidecarToken(): string | null {
+  if (runtimeSidecarToken) return runtimeSidecarToken;
+  if (typeof window === "undefined") return null;
+  return normalizeSidecarToken(window.__TAFSEER_SIDECAR_TOKEN__);
+}
+
+function authHeaders(extra?: HeadersInit): Headers {
+  const headers = new Headers(extra);
+  const token = getSidecarToken();
+  if (token) headers.set("X-Tafseer-Token", token);
+  return headers;
+}
 
 function normalizeSidecarUrl(candidate: unknown): string | null {
   if (typeof candidate !== "string") return null;
@@ -197,6 +231,10 @@ function withTimeout(
   external?: AbortSignal,
 ): { signal: AbortSignal; dispose: () => void } {
   const controller = new AbortController();
+  if (external?.aborted) {
+    controller.abort();
+    return { signal: controller.signal, dispose: () => {} };
+  }
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   const onAbort = () => controller.abort();
   external?.addEventListener("abort", onAbort);
@@ -218,6 +256,7 @@ async function request<T>(
   try {
     const response = await fetch(`${getSidecarUrl()}${path}`, {
       ...init,
+      headers: authHeaders(init.headers),
       signal: timeout.signal,
     });
     if (!response.ok) throw await errorFromResponse(response);
@@ -295,15 +334,15 @@ async function requestWithSseFallback<T>(
   } else {
     signal?.addEventListener("abort", onExternalAbort);
   }
-  resetIdle();
 
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   try {
     const response = await fetch(`${getSidecarUrl()}${path}`, {
       method: "POST",
-      headers: {
+      headers: authHeaders({
         "Content-Type": "application/json",
         Accept: "text/event-stream, application/json",
-      },
+      }),
       body: JSON.stringify(body),
       signal: controller.signal,
     });
@@ -317,7 +356,10 @@ async function requestWithSseFallback<T>(
       throw new ApiError("The progress stream returned no body.", 0, "empty-stream");
     }
 
-    const reader = response.body.getReader();
+    // Only arm the SSE idle timer once the response is confirmed to be a stream;
+    // plain JSON responses rely on the overall request timeout.
+    resetIdle();
+    reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
     let donePayload: T | undefined;
@@ -374,7 +416,7 @@ async function requestWithSseFallback<T>(
       const { done, value } = await reader.read();
       if (done) break;
       resetIdle();
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
       let boundary = buffer.indexOf("\n\n");
       while (boundary !== -1) {
         flushFrame(buffer.slice(0, boundary));
@@ -382,8 +424,9 @@ async function requestWithSseFallback<T>(
         boundary = buffer.indexOf("\n\n");
       }
     }
-    const tail = decoder.decode().replace(/\r\n/g, "\n");
+    const tail = decoder.decode();
     if (tail) buffer += tail;
+    buffer = buffer.replace(/\r\n/g, "\n");
     if (buffer.trim()) flushFrame(buffer);
 
     if (streamError) throw streamError;
@@ -418,6 +461,7 @@ async function requestWithSseFallback<T>(
   } finally {
     window.clearTimeout(overallTimer);
     if (idleTimer !== null) window.clearTimeout(idleTimer);
+    reader?.cancel().catch(() => {});
     signal?.removeEventListener("abort", onExternalAbort);
   }
 }
@@ -904,7 +948,7 @@ export function importFonts(
 export function registerFontsOnDisk(fontPaths: string[]): Promise<FontImportResponse> {
   return request<FontImportResponse>(
     "/fonts/import",
-    { method: "POST", body: JSON.stringify({ font_paths: fontPaths }) },
+    jsonBody({ font_paths: fontPaths }),
     { timeoutMs: 60_000 },
   );
 }
@@ -1012,8 +1056,8 @@ export interface RenderEvent {
   event: RenderEventName;
   jobId: string;
   status: string;
-  /** Overall batch progress, 0..1. */
-  progress: number;
+  /** Overall batch progress, 0..1 (omitted when the sidecar does not supply it). */
+  progress?: number;
   clipIndex?: number;
   clipCount?: number;
   clipProgress?: number;
@@ -1080,7 +1124,7 @@ function toRenderEvent(event: RenderEventName, raw: RawRenderPayload): RenderEve
     event,
     jobId: raw.job_id ?? "",
     status: raw.status ?? "processing",
-    progress: typeof raw.progress === "number" ? raw.progress : 0,
+    progress: typeof raw.progress === "number" ? raw.progress : undefined,
     clipIndex: raw.clip_index,
     clipCount: raw.clip_count,
     clipProgress: raw.clip_progress,
@@ -1117,22 +1161,59 @@ export async function streamRenderBatch(
   body: RenderBatchRequest,
   onEvent: (event: RenderEvent) => void,
   signal?: AbortSignal,
+  idleTimeoutMs = 180_000,
 ): Promise<RenderStreamResult> {
+  const controller = new AbortController();
+  const abortState: { reason: "external" | "idle" | null } = { reason: null };
+  let idleTimer: number | null = null;
+
+  const resetIdle = () => {
+    if (idleTimer !== null) window.clearTimeout(idleTimer);
+    idleTimer = window.setTimeout(() => {
+      abortState.reason = "idle";
+      controller.abort();
+    }, idleTimeoutMs);
+  };
+  const onExternalAbort = () => {
+    abortState.reason = "external";
+    controller.abort();
+  };
+  if (signal?.aborted) {
+    abortState.reason = "external";
+    controller.abort();
+  } else {
+    signal?.addEventListener("abort", onExternalAbort);
+  }
+
   let response: Response;
   try {
     response = await fetch(`${getSidecarUrl()}/render-batch`, {
       ...jsonBody(body),
-      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-      signal,
+      headers: authHeaders({
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+      }),
+      signal: controller.signal,
     });
   } catch (error) {
+    if (idleTimer !== null) window.clearTimeout(idleTimer);
+    signal?.removeEventListener("abort", onExternalAbort);
     // Offline / DNS / abort before the stream opens: surface the same
     // actionable message as the REST calls instead of a raw "Failed to fetch".
     throw toApiError(error);
   }
-  if (!response.ok) throw await errorFromResponse(response);
-  if (!response.body) throw new ApiError("The render stream returned no body.", 0);
+  if (!response.ok) {
+    if (idleTimer !== null) window.clearTimeout(idleTimer);
+    signal?.removeEventListener("abort", onExternalAbort);
+    throw await errorFromResponse(response);
+  }
+  if (!response.body) {
+    if (idleTimer !== null) window.clearTimeout(idleTimer);
+    signal?.removeEventListener("abort", onExternalAbort);
+    throw new ApiError("The render stream returned no body.", 0);
+  }
 
+  resetIdle();
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -1146,20 +1227,23 @@ export async function streamRenderBatch(
       else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
     }
     if (!dataLines.length) return;
+    let payload: RawRenderPayload;
     try {
-      const payload = JSON.parse(dataLines.join("\n")) as RawRenderPayload;
-      if (event === "done") completed = true;
-      onEvent(toRenderEvent(event, payload));
+      payload = JSON.parse(dataLines.join("\n")) as RawRenderPayload;
     } catch {
-      /* Ignore malformed frames; the stream keeps flowing. */
+      /* Ignore malformed JSON frames; the stream keeps flowing. */
+      return;
     }
+    if (event === "done") completed = true;
+    onEvent(toRenderEvent(event, payload));
   };
 
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      resetIdle();
+      buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
       let boundary = buffer.indexOf("\n\n");
       while (boundary !== -1) {
         flushChunk(buffer.slice(0, boundary));
@@ -1167,10 +1251,24 @@ export async function streamRenderBatch(
         boundary = buffer.indexOf("\n\n");
       }
     }
+    const tail = decoder.decode();
+    if (tail) buffer += tail;
+    buffer = buffer.replace(/\r\n/g, "\n");
     if (buffer.trim()) flushChunk(buffer);
   } catch (error) {
+    if (abortState.reason === "idle") {
+      throw new ApiError(
+        `The sidecar stopped sending render progress for ${Math.round(idleTimeoutMs / 1000)}s.`,
+        0,
+        "idle-timeout",
+      );
+    }
     // Network drop or abort mid-stream: normalise to ApiError like request().
     throw toApiError(error);
+  } finally {
+    if (idleTimer !== null) window.clearTimeout(idleTimer);
+    signal?.removeEventListener("abort", onExternalAbort);
+    reader.cancel().catch(() => {});
   }
   return { completed };
 }

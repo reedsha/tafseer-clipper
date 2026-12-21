@@ -13,6 +13,8 @@
  * can import it without a cycle.
  */
 
+import { toast } from "sonner";
+
 import {
   buildFullVideoClip,
   effectiveTranscriptDuration,
@@ -304,8 +306,13 @@ function readJournal(): PendingResult[] {
 function writeJournal(list: PendingResult[]): void {
   try {
     localStorage.setItem(PENDING_KEY, JSON.stringify(list.slice(-MAX_PENDING)));
-  } catch {
-    /* Storage unavailable — the result is still applied if the project is open. */
+  } catch (error) {
+    toast.warning("Background task result could not be saved", {
+      description:
+        error instanceof DOMException && error.name === "QuotaExceededError"
+          ? "Local browser storage is full; reopen the session before closing."
+          : "Local browser storage is unavailable.",
+    });
   }
 }
 

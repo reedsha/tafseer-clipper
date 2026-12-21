@@ -8,7 +8,7 @@ import {
   type FontInfo,
   type HealthResponse,
 } from "@/lib/api";
-import { unloadImportedFont } from "@/lib/fonts";
+import { unloadAllImportedFonts, unloadImportedFont } from "@/lib/fonts";
 import { isDesktopRuntime } from "@/lib/projectFile";
 import {
   fetchSidecarShellStatus,
@@ -21,7 +21,11 @@ import {
   DEFAULT_THAI_STYLE,
 } from "@/lib/projectDefaults";
 import type { GlobalConfigSource } from "@/lib/projectConfig";
-import { loadDesktopSecrets, persistDesktopSecrets } from "@/lib/secrets";
+import {
+  captureLegacyPlaintextKeysOnce,
+  loadDesktopSecrets,
+  persistDesktopSecrets,
+} from "@/lib/secrets";
 import {
   coerceToRange,
   NUMERIC_LIMITS,
@@ -224,7 +228,7 @@ export interface SettingsState extends SettingsData {
   updateStorage: (patch: Partial<StorageSettings>) => void;
 
   setImportedFonts: (fonts: FontInfo[], fontsDir: string | null) => void;
-  removeImportedFont: (key: string) => void;
+  removeImportedFont: (key: string, options?: { deleteFile?: boolean }) => void;
 
   /**
    * Save the current typography as a new preset. The styles can be passed
@@ -249,7 +253,7 @@ export interface SettingsState extends SettingsData {
   updateGlossaryEntry: (id: string, patch: Partial<Omit<GlossaryEntry, "id">>) => void;
   removeGlossaryEntry: (id: string) => void;
 
-  exportSettings: () => string;
+  exportSettings: (options?: { includeApiKeys?: boolean }) => string;
   importSettings: (text: string) => { ok: true } | { ok: false; error: string };
   resetSettings: () => void;
 
@@ -601,7 +605,7 @@ function coerceSettingsData(raw: unknown): SettingsData {
         cloud.model,
         asString(cloud.reasoningModel, asString(cloud.fastTextModel, DEFAULT_DATA.cloud.model)),
       ),
-      timeout: asNumber(cloud.timeout, DEFAULT_DATA.cloud.timeout),
+      timeout: Math.max(1, asNumber(cloud.timeout, DEFAULT_DATA.cloud.timeout)),
     },
     ollama: {
       baseUrl: asString(ollama.baseUrl, DEFAULT_DATA.ollama.baseUrl),
@@ -707,6 +711,36 @@ let pendingHealthRestart = false;
 let lastReadyGeneration: number | null = null;
 let cloudKeyTouched = false;
 let cloudSttKeyTouched = false;
+let secretsHydrated = false;
+
+captureLegacyPlaintextKeysOnce();
+
+let secretPersistTimer: number | null = null;
+const SECRET_PERSIST_DEBOUNCE_MS = 250;
+
+function clearSecretPersistTimer(): void {
+  if (secretPersistTimer !== null) {
+    window.clearTimeout(secretPersistTimer);
+    secretPersistTimer = null;
+  }
+}
+
+function queueSecretPersist(
+  cloudApiKey: string,
+  cloudSttApiKey: string,
+  immediate = false,
+): void {
+  if (!isDesktopRuntime() || !secretsHydrated) return;
+  clearSecretPersistTimer();
+  if (immediate) {
+    void persistDesktopSecrets(cloudApiKey, cloudSttApiKey);
+    return;
+  }
+  secretPersistTimer = window.setTimeout(() => {
+    secretPersistTimer = null;
+    void persistDesktopSecrets(cloudApiKey, cloudSttApiKey);
+  }, SECRET_PERSIST_DEBOUNCE_MS);
+}
 
 /* A freshly spawned sidecar needs a few seconds to import before its loopback
    socket accepts connections, and the first launch after install can be slower
@@ -731,6 +765,16 @@ function isStoppedShellPhase(phase: SidecarShellStatus["phase"]): boolean {
   return phase === "exited" || phase === "timeout" || phase === "spawn_error";
 }
 
+/** Delete an imported font file from disk in the desktop shell (best effort). */
+export function deleteImportedFontFile(filePath: string): void {
+  if (!filePath || !isDesktopRuntime()) return;
+  void import("@tauri-apps/api/core")
+    .then(({ invoke }) => invoke("delete_imported_font", { filePath }))
+    .catch(() => {
+      /* Older shells or missing files are ignored. */
+    });
+}
+
 export const useSettingsStore = create<SettingsState>()(
   persist(
     (set, get) => ({
@@ -743,19 +787,29 @@ export const useSettingsStore = create<SettingsState>()(
 
       updateCloud: (patch) => {
         if (patch.apiKey !== undefined) cloudKeyTouched = true;
-        set((state) => ({ cloud: { ...state.cloud, ...patch } }));
-        if (patch.apiKey !== undefined && isDesktopRuntime()) {
+        const normalizedPatch =
+          patch.timeout !== undefined
+            ? {
+                ...patch,
+                timeout: Math.max(
+                  1,
+                  Number.isFinite(patch.timeout) ? patch.timeout : DEFAULT_DATA.cloud.timeout,
+                ),
+              }
+            : patch;
+        set((state) => ({ cloud: { ...state.cloud, ...normalizedPatch } }));
+        if (patch.apiKey !== undefined) {
           const { cloud, cloudStt } = get();
-          void persistDesktopSecrets(cloud.apiKey, cloudStt.apiKey);
+          queueSecretPersist(cloud.apiKey, cloudStt.apiKey);
         }
       },
       updateOllama: (patch) => set((state) => ({ ollama: { ...state.ollama, ...patch } })),
       updateCloudStt: (patch) => {
         if (patch.apiKey !== undefined) cloudSttKeyTouched = true;
         set((state) => ({ cloudStt: { ...state.cloudStt, ...patch } }));
-        if (patch.apiKey !== undefined && isDesktopRuntime()) {
+        if (patch.apiKey !== undefined) {
           const { cloud, cloudStt } = get();
-          void persistDesktopSecrets(cloud.apiKey, cloudStt.apiKey);
+          queueSecretPersist(cloud.apiKey, cloudStt.apiKey);
         }
       },
       updateWhisper: (patch) => set((state) => ({ whisper: { ...state.whisper, ...patch } })),
@@ -785,13 +839,19 @@ export const useSettingsStore = create<SettingsState>()(
           };
         }),
 
-      removeImportedFont: (key) => {
+      removeImportedFont: (key, options) => {
+        const removed = get().importedFonts.find(
+          (font) => `${font.family}::${font.style}` === key,
+        );
         unloadImportedFont(key);
         set((state) => ({
           importedFonts: state.importedFonts.filter(
             (font) => `${font.family}::${font.style}` !== key,
           ),
         }));
+        if (options?.deleteFile !== false && removed?.path) {
+          deleteImportedFontFile(removed.path);
+        }
       },
 
       createPreset: (name, styles) => {
@@ -873,17 +933,27 @@ export const useSettingsStore = create<SettingsState>()(
       removeGlossaryEntry: (id) =>
         set((state) => ({ glossary: state.glossary.filter((entry) => entry.id !== id) })),
 
-      exportSettings: () =>
-        JSON.stringify(
+      exportSettings: (options) => {
+        const data = pickSettingsData(get());
+        const includeApiKeys = options?.includeApiKeys === true;
+        const settings = includeApiKeys
+          ? data
+          : {
+              ...data,
+              cloud: { ...data.cloud, apiKey: "" },
+              cloudStt: { ...data.cloudStt, apiKey: "" },
+            };
+        return JSON.stringify(
           {
             format: SETTINGS_FORMAT,
             version: 1,
             exportedAt: new Date().toISOString(),
-            settings: pickSettingsData(get()),
+            settings,
           },
           null,
           2,
-        ),
+        );
+      },
 
       importSettings: (text) => {
         let payload: unknown;
@@ -899,19 +969,16 @@ export const useSettingsStore = create<SettingsState>()(
         cloudKeyTouched = true;
         cloudSttKeyTouched = true;
         set({ ...data });
-        if (isDesktopRuntime()) {
-          void persistDesktopSecrets(data.cloud.apiKey, data.cloudStt.apiKey);
-        }
+        queueSecretPersist(data.cloud.apiKey, data.cloudStt.apiKey, true);
         return { ok: true };
       },
 
       resetSettings: () => {
         cloudKeyTouched = true;
         cloudSttKeyTouched = true;
+        unloadAllImportedFonts();
         set({ ...structuredClone(DEFAULT_DATA) });
-        if (isDesktopRuntime()) {
-          void persistDesktopSecrets("", "");
-        }
+        queueSecretPersist("", "", true);
       },
 
       syncShellSidecarStatus: (shell) => {
@@ -1088,6 +1155,29 @@ export const useSettingsStore = create<SettingsState>()(
             refresh: options?.force === true,
             ollamaBaseUrl: get().ollama.baseUrl,
           });
+          // Guard against a stale response landing after a sidecar restart or URL change.
+          const latestShell = getSidecarShellStatus();
+          if (latestShell?.phase === "starting") {
+            return;
+          }
+          if (latestShell && isStoppedShellPhase(latestShell.phase)) {
+            clearBootRetryTimer();
+            bootRetryDeadline = 0;
+            set({
+              sidecar: {
+                status: "offline",
+                health: null,
+                error: latestShell.error ?? "The processing engine could not start.",
+                checkedAt: Date.now(),
+              },
+            });
+            return;
+          }
+          if (requestedUrl !== null && getSidecarUrl() !== requestedUrl) {
+            pendingHealthRecheck = true;
+            pendingHealthForce = true;
+            return;
+          }
           bootRetryDeadline = 0;
           clearBootRetryTimer();
           set({
@@ -1226,6 +1316,8 @@ export async function hydrateDesktopSettingsSecrets(): Promise<void> {
   }
 
   if (cloudKeyTouched || cloudSttKeyTouched) {
+    clearSecretPersistTimer();
     await persistDesktopSecrets(nextCloudKey, nextSttKey);
   }
+  secretsHydrated = true;
 }
