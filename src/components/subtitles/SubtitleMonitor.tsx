@@ -419,8 +419,19 @@ export const SubtitleMonitor = forwardRef<SubtitleMonitorHandle, SubtitleMonitor
       playing || overlayMode === "playhead"
         ? cueAt(cues, clipTime)
         : (cues.find((cue) => cue.id === selectedCueId) ?? null);
-    const activeInsert =
-      inserts.find((item) => clipTime >= item.start - 0.001 && clipTime < item.end) ?? null;
+    const activeInserts = inserts
+      .filter((item) => clipTime >= item.start - 0.001 && clipTime < item.end)
+      .sort((a, b) => a.start - b.start || a.end - b.end);
+    const opaqueFullFrameInsert = activeInserts.some(
+      (ins) =>
+        ins.fit !== "contain" &&
+        (ins.fade ?? 0) <= 0 &&
+        ins.rect.x <= 0.005 &&
+        ins.rect.y <= 0.005 &&
+        ins.rect.width >= 0.99 &&
+        ins.rect.height >= 0.99 &&
+        (ins.kind === "video" || !/\.(png|webp|gif)$/i.test(ins.path)),
+    );
 
     return (
       <div
@@ -436,7 +447,7 @@ export const SubtitleMonitor = forwardRef<SubtitleMonitorHandle, SubtitleMonitor
         >
           {mediaSrc && !error ? (
             <>
-              {effectiveFraming === "blur-fill" ? (
+              {effectiveFraming === "blur-fill" && !opaqueFullFrameInsert ? (
                 <canvas
                   ref={backdropCanvasRef}
                   width={180}
@@ -460,7 +471,7 @@ export const SubtitleMonitor = forwardRef<SubtitleMonitorHandle, SubtitleMonitor
                 onLoadedMetadata={handleForegroundMetadata}
                 onLoadedData={() => {
                   flushPending();
-                  drawBackdrop();
+                  if (!opaqueFullFrameInsert) drawBackdrop();
                 }}
                 onTimeUpdate={handleTimeUpdate}
                 onSeeked={handleSeeked}
@@ -473,6 +484,7 @@ export const SubtitleMonitor = forwardRef<SubtitleMonitorHandle, SubtitleMonitor
                     const probe = target
                       ? await probeMediaSrc(target)
                       : { ok: false, status: null, size: null };
+                    if (foregroundRef.current?.getAttribute("src") !== target) return;
                     const kind = classifyMediaFailure(code, probe);
                     setError({ kind, message: mediaFailureMessage(kind) });
                     if (kind === "missing" || kind === "forbidden") {
@@ -504,8 +516,9 @@ export const SubtitleMonitor = forwardRef<SubtitleMonitorHandle, SubtitleMonitor
             </div>
           )}
 
-          {activeInsert ? (
+          {activeInserts.map((activeInsert) => (
             <InsertOverlayBox
+              key={activeInsert.id}
               insert={activeInsert}
               frameWidth={box.width}
               frameHeight={box.height}
@@ -517,7 +530,7 @@ export const SubtitleMonitor = forwardRef<SubtitleMonitorHandle, SubtitleMonitor
               onSelect={(id) => onSelectInsert?.(id)}
               onCommitRect={onCommitInsertRect}
             />
-          ) : null}
+          ))}
 
           <SubtitleOverlay
             resolution={resolution}

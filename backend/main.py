@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import inspect
 import json
 import logging
@@ -38,6 +39,7 @@ from dataclasses import dataclass, field
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Literal, TypeVar
+from urllib.parse import urlsplit
 
 import config
 
@@ -105,6 +107,10 @@ def _setup_logging() -> Path | None:
     handler.setFormatter(formatter)
     handler._tafseer_file = True  # type: ignore[attr-defined]
     root.addHandler(handler)
+    # Prevent full URLs/query strings or Authorization headers from landing in
+    # the field-support log file.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     return log_file
 
 
@@ -168,6 +174,33 @@ class TimeRange(BaseModel):
         return self
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+
+
+def _extract_host_without_port(raw_host: str) -> str:
+    host = raw_host.strip().lower()
+    if not host:
+        return ""
+    if host.startswith("["):
+        end = host.find("]")
+        return host[: end + 1] if end != -1 else host
+    if host.count(":") == 1:
+        return host.split(":", 1)[0]
+    return host
+
+
+def _validate_http_url(url: str, *, loopback_only: bool = False) -> str:
+    cleaned = url.strip()
+    if not cleaned:
+        raise ValueError("URL must not be empty.")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("URL must use http:// or https:// with a valid host.")
+    if loopback_only and parsed.hostname.lower() not in {"127.0.0.1", "localhost", "::1"}:
+        raise ValueError("Ollama base URL must point to a loopback host.")
+    return cleaned
+
+
 class ProviderOverride(BaseModel):
     """Optional per-request override of the Settings drawer values."""
 
@@ -177,6 +210,13 @@ class ProviderOverride(BaseModel):
     api_key: str | None = Field(default=None, description="Bearer token; omit for Ollama.")
     model: str | None = Field(default=None, description="Model id for this call.")
     timeout: float | None = Field(default=None, gt=0, description="Seconds.")
+
+    @field_validator("base_url")
+    @classmethod
+    def _check_base_url(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return value
+        return _validate_http_url(value, loopback_only=False)
 
     def to_service(self) -> analyzer.ProviderOverride:
         return analyzer.ProviderOverride(
@@ -225,6 +265,13 @@ class DecisionProvider(BaseModel):
         description="Advanced: full decisions URL that replaces the built-in path.",
     )
     timeout: float | None = Field(default=None, gt=0, description="Seconds.")
+
+    @field_validator("base_url", "endpoint_url")
+    @classmethod
+    def _check_urls(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return value
+        return _validate_http_url(value, loopback_only=False)
 
     def to_service(self) -> decision.DecisionProviderOverride:
         return decision.DecisionProviderOverride(
@@ -351,6 +398,11 @@ class CloudSttConfig(BaseModel):
     api_key: str | None = None
     model: str = Field(default="whisper-1")
     language: str | None = None
+
+    @field_validator("base_url")
+    @classmethod
+    def _check_base_url(cls, value: str) -> str:
+        return _validate_http_url(value, loopback_only=False)
 
 
 class TranscribeRequest(BaseModel):
@@ -939,7 +991,28 @@ _AUDIO_TTL_SECONDS = 7 * 24 * 60 * 60
 #: ``disk_cache_bytes`` walks the whole work dir; the UI polls /health every
 #: 15 s, so cache the total for ~5 s (same idea as the NVENC probe).
 _disk_cache: tuple[float, int] | None = None
+_disk_cache_lock = threading.Lock()
 _DISK_CACHE_TTL = 5.0
+#: In-flight WAV paths currently being extracted/transcribed; never pruned.
+_active_wav_lock = threading.Lock()
+_active_wav_paths: set[Path] = set()
+_TRANSCRIPT_TTL_SECONDS = 30 * 24 * 60 * 60
+_FONT_UPLOAD_TTL_SECONDS = 60 * 60
+
+
+def _mark_wav_active(path: Path) -> None:
+    with _active_wav_lock:
+        _active_wav_paths.add(path.resolve())
+
+
+def _unmark_wav_active(path: Path) -> None:
+    with _active_wav_lock:
+        _active_wav_paths.discard(path.resolve())
+
+
+def _is_wav_active(path: Path) -> bool:
+    with _active_wav_lock:
+        return path.resolve() in _active_wav_paths
 
 
 def _directory_size(root: Path) -> int:
@@ -966,21 +1039,23 @@ def _directory_size(root: Path) -> int:
 def _disk_cache_bytes() -> int:
     global _disk_cache
     now = time.monotonic()
-    if _disk_cache is not None and now - _disk_cache[0] < _DISK_CACHE_TTL:
-        return _disk_cache[1]
+    with _disk_cache_lock:
+        if _disk_cache is not None and now - _disk_cache[0] < _DISK_CACHE_TTL:
+            return _disk_cache[1]
     try:
         total = _directory_size(config.work_dir())
     except OSError:  # pragma: no cover - /health must never fail on cache I/O
         total = 0
-    _disk_cache = (now, total)
+    with _disk_cache_lock:
+        _disk_cache = (time.monotonic(), total)
     return total
 
 
 def _prune_work_dir() -> None:
-    """Delete stale job folders (>24 h) and extracted WAVs (>7 d).
+    """Delete stale job folders (>24 h), font staging (>1 h), and extracted WAVs (>7 d).
 
-    Runs on startup, must never block or fail it: every filesystem error is
-    logged and skipped.  ``work_dir()/transcripts`` is deliberately untouched.
+    Runs on startup and after renders; must never block or fail startup and
+    never deletes WAVs currently held by an active transcription job.
     """
     global _disk_cache
     now = time.time()
@@ -1004,12 +1079,28 @@ def _prune_work_dir() -> None:
         logger.warning("Could not prune the job cache: %s", exc)
 
     try:
+        uploads_dir = config.work_dir() / "font_uploads"
+        if uploads_dir.is_dir():
+            for child in uploads_dir.iterdir():
+                try:
+                    if now - child.stat().st_mtime > _FONT_UPLOAD_TTL_SECONDS:
+                        if child.is_dir():
+                            shutil.rmtree(child, ignore_errors=True)
+                        else:
+                            child.unlink(missing_ok=True)
+                except OSError:
+                    continue
+    except OSError as exc:  # pragma: no cover - read-only work dir
+        logger.warning("Could not prune font upload staging: %s", exc)
+
+    try:
         audio_dir = config.work_dir() / "audio"
         if audio_dir.is_dir():
             for child in audio_dir.iterdir():
                 try:
                     if (
                         child.is_file()
+                        and not _is_wav_active(child)
                         and now - child.stat().st_mtime > _AUDIO_TTL_SECONDS
                     ):
                         child.unlink(missing_ok=True)
@@ -1019,7 +1110,22 @@ def _prune_work_dir() -> None:
     except OSError as exc:  # pragma: no cover - read-only work dir
         logger.warning("Could not prune the audio cache: %s", exc)
 
-    # 5 GB hard ceiling quota: evict oldest audio WAVs until below 4 GB.
+    try:
+        transcripts_dir = config.work_dir() / "transcripts"
+        if transcripts_dir.is_dir():
+            for child in transcripts_dir.iterdir():
+                try:
+                    if (
+                        child.is_file()
+                        and now - child.stat().st_mtime > _TRANSCRIPT_TTL_SECONDS
+                    ):
+                        child.unlink(missing_ok=True)
+                except OSError:
+                    continue
+    except OSError as exc:  # pragma: no cover - read-only work dir
+        logger.warning("Could not prune transcript cache: %s", exc)
+
+    # 5 GB hard ceiling quota: evict oldest inactive audio WAVs until below 4 GB.
     try:
         total_bytes = 0
         wav_files: list[tuple[float, Path]] = []
@@ -1030,7 +1136,8 @@ def _prune_work_dir() -> None:
                     try:
                         st = child.stat()
                         total_bytes += st.st_size
-                        wav_files.append((st.st_mtime, child))
+                        if not _is_wav_active(child):
+                            wav_files.append((st.st_mtime, child))
                     except OSError:
                         continue
         # Also count jobs dir.
@@ -1046,9 +1153,11 @@ def _prune_work_dir() -> None:
         target_bytes = 4 * 1024 * 1024 * 1024
         if total_bytes > limit_bytes:
             wav_files.sort()  # oldest first
-            for mtime, path in wav_files:
+            for _mtime, path in wav_files:
                 if total_bytes <= target_bytes:
                     break
+                if _is_wav_active(path):
+                    continue
                 try:
                     size = path.stat().st_size
                     path.unlink(missing_ok=True)
@@ -1059,7 +1168,8 @@ def _prune_work_dir() -> None:
     except Exception:  # pragma: no cover
         logger.exception("Quota pruning failed; continuing")
 
-    _disk_cache = None
+    with _disk_cache_lock:
+        _disk_cache = None
     if removed_jobs or removed_wavs:
         logger.info(
             "Pruned cache: %d stale job folder(s) and %d extracted WAV(s)",
@@ -1072,8 +1182,8 @@ def _prune_work_dir() -> None:
 # App
 # --------------------------------------------------------------------------- #
 def _shutdown_cleanup() -> tuple[int, bool]:
-    """Kill in-flight FFmpeg encodes and release GPU memory when Tauri stops us."""
-    terminated = renderer.terminate_active_processes()
+    """Kill in-flight FFmpeg encodes/extractions and release GPU memory when Tauri stops us."""
+    terminated = renderer.terminate_active_processes() + transcriber.terminate_active_processes()
     unloaded = transcriber.get_transcriber().unload()
     logger.info(
         "Shutdown cleanup: %d FFmpeg process(es) terminated, whisper unloaded=%s",
@@ -1081,6 +1191,10 @@ def _shutdown_cleanup() -> tuple[int, bool]:
         unloaded,
     )
     return terminated, unloaded
+
+
+#: Port emitted inside ``_lifespan`` once uvicorn finishes startup (None under TestClient).
+_BOUND_PORT: int | None = None
 
 
 @asynccontextmanager
@@ -1106,6 +1220,10 @@ async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
                 logger.exception("Periodic cache prune failed")
 
     prune_task = asyncio.create_task(_periodic_prune_task())
+    if _BOUND_PORT is not None:
+        # Unbuffered handshake emitted once FastAPI lifespan is up and uvicorn is bound.
+        sys.stdout.write(f"TAFSEER_SIDECAR_READY:port={_BOUND_PORT}\n")
+        sys.stdout.flush()
     try:
         yield
     finally:
@@ -1117,18 +1235,23 @@ async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
         await analyzer.close_http_client()
 
 
-#: The WebView origin differs between dev (Vite on :1420), the Playwright E2E
-#: preview server (:4173) and production (``tauri.localhost``); everything else
-#: is rejected - the sidecar is loopback only and serves exactly the six
-#: contract routes.
-ALLOWED_ORIGINS = [
-    "http://localhost:1420",
-    "http://127.0.0.1:1420",
-    "http://localhost:4173",
-    "http://127.0.0.1:4173",
-    "http://tauri.localhost",
-    "https://tauri.localhost",
-]
+#: Production packaged builds trust only the WebView origin (``tauri.localhost``);
+#: dev/E2E runs additionally allow Vite (:1420) and preview (:4173).
+ALLOWED_ORIGINS = (
+    [
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+    ]
+    if config.is_frozen()
+    else [
+        "http://localhost:1420",
+        "http://127.0.0.1:1420",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+    ]
+)
 
 app = FastAPI(
     title=config.APP_NAME,
@@ -1139,6 +1262,23 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None,
 )
+
+
+@app.middleware("http")
+async def _security_middleware(request: Request, call_next: Callable[[Request], Awaitable[Any]]):
+    host = _extract_host_without_port(request.headers.get("host", ""))
+    allowed_hosts = _LOOPBACK_HOSTS if config.is_frozen() else (_LOOPBACK_HOSTS | {"testserver"})
+    if host not in allowed_hosts:
+        return JSONResponse(status_code=403, content={"detail": "Forbidden host header."})
+
+    expected_token = os.environ.get("TAFSEER_AUTH_TOKEN", "").strip()
+    if expected_token and request.method != "OPTIONS":
+        supplied = request.headers.get("x-tafseer-token", "")
+        if not hmac.compare_digest(supplied, expected_token):
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized."})
+
+    return await call_next(request)
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -1223,10 +1363,12 @@ OLLAMA_API_SHOW_TIMEOUT_SECONDS = OLLAMA_PROBE_TIMEOUT_SECONDS + 1.0
 
 _ollama_cache: tuple[float, str, OllamaProviderStatus] | None = None
 _ollama_lock = threading.Lock()
+_ollama_caches: dict[str, tuple[float, OllamaProviderStatus]] = {}
 _ollama_version_cache: tuple[float, str, str | None] | None = None
 #: Cache `/api/show` capability probes by `(root, model, digest)` so repeat
 #: `/health` refreshes skip HTTP round trips for unchanged Ollama models.
 _ollama_show_cache: dict[tuple[str, str, str], ModelDetail] = {}
+_OLLAMA_CACHE_MAX_ROOTS = 8
 
 
 def _ollama_root_url(base_url: str | None) -> str:
@@ -1285,7 +1427,9 @@ def _probe_ollama_version(root: str, *, force: bool = False) -> str | None:
     return version
 
 
-def _ollama_model_detail(model: str, root: str) -> ModelDetail:
+def _ollama_model_detail(
+    model: str, root: str, client: httpx.Client | None = None
+) -> ModelDetail:
     """Classify one Ollama model via its native ``/api/show`` metadata.
 
     Runs inside the cached probe path so repeated ``/health`` calls do not
@@ -1294,23 +1438,28 @@ def _ollama_model_detail(model: str, root: str) -> ModelDetail:
     be hidden); anything unreadable degrades to ``unknown``. Detection must never
     fail ``/health`` (AGENTS.md §3).
     """
+    owned_client: httpx.Client | None = None
+    http = client
+    if http is None:
+        owned_client = httpx.Client(timeout=OLLAMA_API_SHOW_TIMEOUT_SECONDS)
+        http = owned_client
     try:
         # Ollama's documented form is POST /api/show {"model": ...}. Older
-        # servers also accept GET with ?name=/?model=, so fall back to those
-        # before giving up — a failed probe must only degrade to "unknown".
-        response = httpx.post(
+        # servers also accept GET with ?name=/?model=, so fall back only on
+        # HTTP method/status rejection (not timeouts or connection errors).
+        response = http.post(
             f"{root}/api/show",
             json={"model": model},
             timeout=OLLAMA_API_SHOW_TIMEOUT_SECONDS,
         )
-        if response.status_code != 200:
-            response = httpx.get(
+        if response.status_code in {400, 404, 405}:
+            response = http.get(
                 f"{root}/api/show",
                 params={"name": model},
                 timeout=OLLAMA_API_SHOW_TIMEOUT_SECONDS,
             )
-        if response.status_code != 200:
-            response = httpx.get(
+        if response.status_code in {400, 404, 405}:
+            response = http.get(
                 f"{root}/api/show",
                 params={"model": model},
                 timeout=OLLAMA_API_SHOW_TIMEOUT_SECONDS,
@@ -1320,6 +1469,9 @@ def _ollama_model_detail(model: str, root: str) -> ModelDetail:
         payload = response.json()
     except Exception:  # noqa: BLE001 - detection must never fail /health
         return ModelDetail(id=model, kind="unknown", evidence="probe failed")
+    finally:
+        if owned_client is not None:
+            owned_client.close()
     capabilities = payload.get("capabilities") if isinstance(payload, dict) else None
     if isinstance(capabilities, list):
         caps = {str(item).lower() for item in capabilities}
@@ -1344,68 +1496,83 @@ def _probe_ollama(
     root = _ollama_root_url(base_url)
     now = time.monotonic()
     with _ollama_lock:
-        if not force and _ollama_cache is not None and _ollama_cache[1] == root:
+        cached_entry = None if force else _ollama_caches.get(root)
+        if cached_entry is not None:
             ttl = (
                 OLLAMA_PROBE_TTL_SECONDS
-                if _ollama_cache[2].detected
+                if cached_entry[1].detected
                 else OLLAMA_MISS_TTL_SECONDS
             )
-            if now - _ollama_cache[0] < ttl:
-                return _ollama_cache[2]
+            if now - cached_entry[0] < ttl:
+                return cached_entry[1]
 
     status = OllamaProviderStatus(detected=False, url=root, models=[])
     try:
-        response = httpx.get(
-            f"{root}/api/tags", timeout=OLLAMA_PROBE_TIMEOUT_SECONDS
-        )
-        if response.status_code == 200:
-            payload = response.json()
-            entries = payload.get("models") if isinstance(payload, dict) else None
-            digests: dict[str, str] = {}
-            if isinstance(entries, list):
-                for entry in entries:
-                    if not isinstance(entry, dict):
-                        continue
-                    name = entry.get("name")
-                    if isinstance(name, str) and name and _is_chat_capable_model(name):
-                        digests[name] = str(entry.get("digest") or "")
-            model_names = sorted(digests)
-            details_by_name: dict[str, ModelDetail] = {}
-            uncached: list[tuple[str, str]] = []
-            with _ollama_lock:
-                for name in model_names:
-                    digest = digests[name]
-                    cached = None if force else _ollama_show_cache.get((root, name, digest))
-                    if cached is not None:
-                        details_by_name[name] = cached
-                    else:
-                        uncached.append((name, digest))
-            if uncached:
-                if len(uncached) > 1:
-                    with ThreadPoolExecutor(max_workers=min(4, len(uncached))) as pool:
-                        fetched = list(
-                            pool.map(lambda item: _ollama_model_detail(item[0], root), uncached)
-                        )
-                else:
-                    fetched = [_ollama_model_detail(uncached[0][0], root)]
-                with _ollama_lock:
-                    for (name, digest), detail in zip(uncached, fetched):
-                        details_by_name[name] = detail
-                        _ollama_show_cache[(root, name, digest)] = detail
-            status = OllamaProviderStatus(
-                detected=True,
-                url=root,
-                models=model_names,
-                decision_models=sorted(
-                    {name for name in model_names if _is_decision_model(name)}
-                ),
-                models_detail=[details_by_name[name] for name in model_names],
+        with httpx.Client(timeout=OLLAMA_PROBE_TIMEOUT_SECONDS) as client:
+            response = client.get(
+                f"{root}/api/tags", timeout=OLLAMA_PROBE_TIMEOUT_SECONDS
             )
+            if response.status_code == 200:
+                payload = response.json()
+                entries = payload.get("models") if isinstance(payload, dict) else None
+                digests: dict[str, str] = {}
+                if isinstance(entries, list):
+                    for entry in entries:
+                        if not isinstance(entry, dict):
+                            continue
+                        name = entry.get("name")
+                        if isinstance(name, str) and name and _is_chat_capable_model(name):
+                            digests[name] = str(entry.get("digest") or "")
+                model_names = sorted(digests)
+                details_by_name: dict[str, ModelDetail] = {}
+                uncached: list[tuple[str, str]] = []
+                with _ollama_lock:
+                    for name in model_names:
+                        digest = digests[name]
+                        cached = (
+                            None
+                            if force
+                            else _ollama_show_cache.get((root, name, digest))
+                        )
+                        if cached is not None:
+                            details_by_name[name] = cached
+                        else:
+                            uncached.append((name, digest))
+                if uncached:
+                    if len(uncached) > 1:
+                        with ThreadPoolExecutor(max_workers=min(4, len(uncached))) as pool:
+                            fetched = list(
+                                pool.map(
+                                    lambda item: _ollama_model_detail(item[0], root, client),
+                                    uncached,
+                                )
+                            )
+                    else:
+                        fetched = [_ollama_model_detail(uncached[0][0], root, client)]
+                    with _ollama_lock:
+                        for (name, digest), detail in zip(uncached, fetched):
+                            details_by_name[name] = detail
+                            if detail.evidence != "probe failed":
+                                _ollama_show_cache[(root, name, digest)] = detail
+                status = OllamaProviderStatus(
+                    detected=True,
+                    url=root,
+                    models=model_names,
+                    decision_models=sorted(
+                        {name for name in model_names if _is_decision_model(name)}
+                    ),
+                    models_detail=[details_by_name[name] for name in model_names],
+                )
     except Exception:  # noqa: BLE001 - detection must never fail /health
         pass
 
+    done_at = time.monotonic()
     with _ollama_lock:
-        _ollama_cache = (now, root, status)
+        if len(_ollama_caches) >= _OLLAMA_CACHE_MAX_ROOTS and root not in _ollama_caches:
+            oldest_root = min(_ollama_caches, key=lambda key: _ollama_caches[key][0])
+            _ollama_caches.pop(oldest_root, None)
+        _ollama_caches[root] = (done_at, status)
+        _ollama_cache = (done_at, root, status)
     return status
 
 
@@ -1475,6 +1642,11 @@ async def health(
     keeps the previous behaviour.
     """
     global _whisper_cache, _hardware_cache, _ollama_cache, _ollama_version_cache
+    if ollama_base_url is not None and ollama_base_url.strip():
+        try:
+            ollama_base_url = _validate_http_url(ollama_base_url, loopback_only=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     if refresh:
         with _whisper_lock:
             _whisper_cache = None
@@ -1482,6 +1654,7 @@ async def health(
             _hardware_cache = None
         with _ollama_lock:
             _ollama_cache = None
+            _ollama_caches.clear()
             _ollama_version_cache = None
             _ollama_show_cache.clear()
         accel.clear_cache()
@@ -1500,6 +1673,8 @@ async def health(
         )
         if decision.supports_systemone(version):
             decision_endpoint = ollama.url.rstrip("/") + decision.SYSTEMONE_PATH
+    if decision_endpoint is None and ollama.decision_models:
+        ollama = ollama.model_copy(update={"decision_models": []})
     ffmpeg = config.ffmpeg_path()
     return HealthResponse(
         version=config.APP_VERSION,
@@ -1632,7 +1807,14 @@ class ListModelRequest(BaseModel):
     def _non_empty(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("'base_url' must not be empty.")
-        return value
+        return _validate_http_url(value, loopback_only=False)
+
+    @field_validator("endpoint_url")
+    @classmethod
+    def _check_endpoint_url(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return value
+        return _validate_http_url(value, loopback_only=False)
 
 
 class ModelProbeResult(BaseModel):
@@ -1689,18 +1871,23 @@ def _classify_model_entry(
     """Classify one raw ``/models`` entry into a :class:`ModelDetail`."""
     architecture = entry.get("architecture")
     if isinstance(architecture, dict):
-        input_modalities = architecture.get("input_modalities")
-        output_modalities = architecture.get("output_modalities")
-        if isinstance(input_modalities, list) and "Audio" in input_modalities:
+        raw_in = architecture.get("input_modalities")
+        raw_out = architecture.get("output_modalities")
+        in_mods = (
+            {str(item).strip().lower() for item in raw_in if isinstance(item, str)}
+            if isinstance(raw_in, list)
+            else set()
+        )
+        out_mods = (
+            {str(item).strip().lower() for item in raw_out if isinstance(item, str)}
+            if isinstance(raw_out, list)
+            else set()
+        )
+        audio_only = bool(in_mods) and in_mods <= {"audio"}
+        if audio_only:
             return ModelDetail(id=mid, kind="speech", evidence="input_modalities=Audio")
-        if isinstance(output_modalities, list) and "Text" in output_modalities:
-            audio_only = (
-                isinstance(input_modalities, list)
-                and bool(input_modalities)
-                and set(map(str, input_modalities)) <= {"Audio"}
-            )
-            if not audio_only:
-                return ModelDetail(id=mid, kind="text", evidence="output_modalities=Text")
+        if "text" in out_mods:
+            return ModelDetail(id=mid, kind="text", evidence="output_modalities=Text")
 
     endpoints = entry.get("supported_endpoints")
     if isinstance(endpoints, list):
@@ -1744,6 +1931,11 @@ def _extract_model_details(payload: Any) -> list[ModelDetail]:
     allow_name_hint = _payload_emits_metadata(payload)
     details: dict[str, ModelDetail] = {}
     for entry in entries:
+        if isinstance(entry, str):
+            key = entry.strip()
+            if key:
+                details[key] = ModelDetail(id=key, kind="unknown")
+            continue
         if not isinstance(entry, dict):
             continue
         name = entry.get("id") or entry.get("name")
@@ -1913,22 +2105,23 @@ def _stream_async_job(
         done: int | None = None,
         total: int | None = None,
     ) -> None:
-        clamped = float(progress)
-        if not math.isfinite(clamped):
-            clamped = last_emit["progress"]
-        clamped = min(1.0, max(last_emit["progress"], clamped))
-        last_emit["progress"] = clamped
-        payload: dict[str, Any] = {
-            "stage": event_stage,
-            "progress": round(clamped, 4),
-            "label": event_label,
-        }
-        if done is not None:
-            payload["done"] = done
-        if total is not None:
-            payload["total"] = total
+        raw_progress = float(progress)
 
         def _enqueue() -> None:
+            clamped = raw_progress
+            if not math.isfinite(clamped):
+                clamped = last_emit["progress"]
+            clamped = min(1.0, max(last_emit["progress"], clamped))
+            last_emit["progress"] = clamped
+            payload: dict[str, Any] = {
+                "stage": event_stage,
+                "progress": round(clamped, 4),
+                "label": event_label,
+            }
+            if done is not None:
+                payload["done"] = done
+            if total is not None:
+                payload["total"] = total
             queue.put_nowait(("progress", payload))
 
         if threading.current_thread() is threading.main_thread():
@@ -1967,7 +2160,7 @@ def _stream_async_job(
                 await queue.put(("cancelled", None))
             else:
                 await queue.put(("error", {"status": 500, "detail": "Request aborted."}))
-        except BaseException as exc:
+        except Exception as exc:
             if cancel_event.is_set():
                 run_cancel_cleanup()
                 await queue.put(("cancelled", None))
@@ -2250,249 +2443,265 @@ async def extract_and_transcribe(body: TranscribeRequest, request: Request) -> A
                 emit(stage, progress, label, done, total)
 
         report("extracting", 0.04, "Extracting audio track…")
-        if "cancel_event" in inspect.signature(transcriber.extract_audio).parameters:
-            await run_in_threadpool(
-                transcriber.extract_audio, source, wav_path, cancel_event=cancel_event
-            )
-        else:
-            await run_in_threadpool(transcriber.extract_audio, source, wav_path)
-
-        report("waveform", 0.14, "Building waveform preview…")
-        waveform_peaks = await run_in_threadpool(
-            transcriber.compute_waveform_peaks, wav_path
-        )
-
-        report("transcribing", 0.18, "Transcribing speech…")
-
-        def _stt_progress(ratio: float, label: str) -> None:
-            report("transcribing", 0.18 + 0.56 * min(1.0, max(0.0, ratio)), label)
-
+        _mark_wav_active(wav_path)
         engine: transcriber.WhisperTranscriber | None = None
-        if body.use_local_whisper:
-            engine = _engine_for(body)
-            # 3.0 - defer the unload until every enrichment pass (including the
-            # isolated Arabic recitation spans that reuse this warm model) is
-            # done.  Unloading here would only force an immediate reload.
-            transcribe_kwargs: dict[str, Any] = {
-                "initial_prompt": body.initial_prompt or transcriber.RECITATION_INTRO_PROMPT,
-                "language": body.language,
-                "vad_filter": body.vad_filter,
-                "glossary": body.glossary,
-                "auto_unload": False,
-                "cancel_event": cancel_event,
-            }
-            if "on_progress" in inspect.signature(engine.transcribe).parameters:
-                transcribe_kwargs["on_progress"] = _stt_progress
-            result = await run_in_threadpool(
-                engine.transcribe,
-                wav_path,
-                **transcribe_kwargs,
-            )
-        else:
-            assert body.cloud is not None
-            cloud_kwargs: dict[str, Any] = {
-                "base_url": body.cloud.base_url,
-                "api_key": body.cloud.api_key,
-                "model": body.cloud.model,
-                "language": body.cloud.language or body.language,
-                "prompt": body.initial_prompt or transcriber.RECITATION_INTRO_PROMPT,
-                "glossary": body.glossary,
-                "cancel_event": cancel_event,
-            }
-            if "on_progress" in inspect.signature(transcriber.transcribe_cloud).parameters:
-                cloud_kwargs["on_progress"] = _stt_progress
-            result = await transcriber.transcribe_cloud(wav_path, **cloud_kwargs)
-
+        engine_leased = False
+        result: transcriber.TranscriptionResult | None = None
         try:
-            # Step-1 enrichment: Arabic recitation recovery + sentence groups.
-            # Everything is inside the same request; a provider/decision failure
-            # simply leaves the plain transcript in place.
-            decision_provider = _decision_provider(body.decision_provider)
-            provider = None
-            if body.analysis_provider is not None:
-                try:
-                    provider = analyzer.merge_provider(
-                        "reasoning", body.analysis_provider.to_service()
+            try:
+                if "cancel_event" in inspect.signature(transcriber.extract_audio).parameters:
+                    await run_in_threadpool(
+                        transcriber.extract_audio, source, wav_path, cancel_event=cancel_event
                     )
-                except analyzer.LLMError as exc:
-                    logger.warning("Step-1 AI enrichment skipped: %s", exc)
+                else:
+                    await run_in_threadpool(transcriber.extract_audio, source, wav_path)
 
-            resolved_ids: set[int] = set()
-            if body.detect_arabic:
-                report("corpus_check", 0.76, "Matching Qur'an passages…")
-                # Phase B (offline): canonicalize first-pass Arabic segments that
-                # already match the Qur'an corpus without requiring an LLM.
-                result.segments, resolved_ids = await run_in_threadpool(
-                    _apply_phase_b_corpus_short_circuit, result.segments
+                report("waveform", 0.14, "Building waveform preview…")
+                waveform_peaks = await run_in_threadpool(
+                    transcriber.compute_waveform_peaks, wav_path
                 )
 
-            if body.detect_arabic and (provider is not None or decision_provider is not None):
-                report("arabic_audit", 0.80, "Checking Arabic recitation spans…")
-                audit_input = [
-                    {
-                        "id": segment.id,
-                        "start": segment.start,
-                        "end": segment.end,
-                        "text": segment.text,
-                        "language": segment.language,
-                    }
-                    for segment in result.segments
-                    if int(segment.id) not in resolved_ids
-                ]
-                try:
-                    if decision_provider is not None:
-                        spans = await analyzer.audit_arabic_decision(
-                            segments=audit_input,
-                            provider=decision_provider,
-                            escalator=provider,
-                            cancel_event=cancel_event,
-                        )
-                    else:
-                        spans = await analyzer.audit_arabic(
-                            segments=audit_input,
-                            provider=provider,
-                            cancel_event=cancel_event,
-                        )
-                except analyzer.LLMError as exc:
-                    logger.warning("Arabic audit failed; keeping the plain transcript: %s", exc)
-                    spans = []
-                # Trim spans against segments already resolved in Phase B so only
-                # un-canonicalized sub-intervals go to isolated audio re-transcription.
-                if resolved_ids and spans:
-                    resolved_segments = [
-                        segment for segment in result.segments if int(segment.id) in resolved_ids
-                    ]
-                    spans = _trim_spans_around_resolved(spans, resolved_segments)
+                report("transcribing", 0.18, "Transcribing speech…")
 
-                if spans:
-                    report(
-                        "arabic_recover",
-                        0.86,
-                        f"Recovering Arabic recitation ({len(spans)})…",
+                def _stt_progress(ratio: float, label: str) -> None:
+                    report("transcribing", 0.18 + 0.56 * min(1.0, max(0.0, ratio)), label)
+
+                if body.use_local_whisper:
+                    engine = _engine_for(body)
+                    transcriber.acquire_transcriber_lease(engine)
+                    engine_leased = True
+                    # 3.0 - defer the unload until every enrichment pass (including the
+                    # isolated Arabic recitation spans that reuse this warm model) is
+                    # done.  Unloading here would only force an immediate reload.
+                    transcribe_kwargs: dict[str, Any] = {
+                        "initial_prompt": body.initial_prompt or transcriber.RECITATION_INTRO_PROMPT,
+                        "language": body.language,
+                        "vad_filter": body.vad_filter,
+                        "glossary": body.glossary,
+                        "auto_unload": False,
+                        "cancel_event": cancel_event,
+                    }
+                    if "on_progress" in inspect.signature(engine.transcribe).parameters:
+                        transcribe_kwargs["on_progress"] = _stt_progress
+                    result = await run_in_threadpool(
+                        engine.transcribe,
+                        wav_path,
+                        **transcribe_kwargs,
+                    )
+                else:
+                    assert body.cloud is not None
+                    cloud_kwargs: dict[str, Any] = {
+                        "base_url": body.cloud.base_url,
+                        "api_key": body.cloud.api_key,
+                        "model": body.cloud.model,
+                        "language": body.cloud.language or body.language,
+                        "prompt": body.initial_prompt or transcriber.RECITATION_INTRO_PROMPT,
+                        "glossary": body.glossary,
+                        "cancel_event": cancel_event,
+                    }
+                    if "on_progress" in inspect.signature(transcriber.transcribe_cloud).parameters:
+                        cloud_kwargs["on_progress"] = _stt_progress
+                    result = await transcriber.transcribe_cloud(wav_path, **cloud_kwargs)
+
+                # Step-1 enrichment: Arabic recitation recovery + sentence groups.
+                # Everything is inside the same request; a provider/decision failure
+                # simply leaves the plain transcript in place.
+                decision_provider = _decision_provider(body.decision_provider)
+                provider = None
+                if body.analysis_provider is not None:
+                    try:
+                        provider = analyzer.merge_provider(
+                            "reasoning", body.analysis_provider.to_service()
+                        )
+                    except analyzer.LLMError as exc:
+                        logger.warning("Step-1 AI enrichment skipped: %s", exc)
+
+                resolved_ids: set[int] = set()
+                if body.detect_arabic:
+                    report("corpus_check", 0.76, "Matching Qur'an passages…")
+                    # Phase B (offline): canonicalize first-pass Arabic segments that
+                    # already match the Qur'an corpus without requiring an LLM.
+                    result.segments, resolved_ids = await run_in_threadpool(
+                        _apply_phase_b_corpus_short_circuit, result.segments
                     )
 
-                    async def transcribe_span(
-                        path: Path,
-                    ) -> transcriber.TranscriptionResult:
-                        if body.use_local_whisper:
-                            engine = _engine_for(body)
-                            return await run_in_threadpool(
-                                engine.transcribe,
-                                path,
-                                initial_prompt="",
-                                language="ar",
-                                vad_filter=True,
-                                glossary=None,
-                                auto_unload=False,
+                if body.detect_arabic and (provider is not None or decision_provider is not None):
+                    report("arabic_audit", 0.80, "Checking Arabic recitation spans…")
+                    audit_input = [
+                        {
+                            "id": segment.id,
+                            "start": segment.start,
+                            "end": segment.end,
+                            "text": segment.text,
+                            "language": segment.language,
+                        }
+                        for segment in result.segments
+                        if int(segment.id) not in resolved_ids
+                    ]
+                    try:
+                        if decision_provider is not None:
+                            spans = await analyzer.audit_arabic_decision(
+                                segments=audit_input,
+                                provider=decision_provider,
+                                escalator=provider,
                                 cancel_event=cancel_event,
                             )
-                        if body.cloud is None:
-                            raise RuntimeError("Cloud STT config disappeared.")
-                        model = body.arabic_model or body.cloud.model
-                        try:
-                            return await transcriber.transcribe_cloud(
-                                path,
-                                base_url=body.cloud.base_url,
-                                api_key=body.cloud.api_key,
-                                model=model,
-                                language="ar",
-                                prompt=None,
-                                glossary=None,
+                        else:
+                            spans = await analyzer.audit_arabic(
+                                segments=audit_input,
+                                provider=provider,
                                 cancel_event=cancel_event,
                             )
-                        except transcriber.TranscriptionError as exc:
-                            if body.arabic_model and body.arabic_model != body.cloud.model and (
-                                "HTTP 400" in str(exc) or "HTTP 404" in str(exc) or "400" in str(exc) or "404" in str(exc)
-                            ):
-                                logger.warning(
-                                    "Arabic STT model '%s' unavailable (%s); retrying with '%s'.",
-                                    body.arabic_model,
-                                    exc,
-                                    body.cloud.model,
+                    except analyzer.LLMError as exc:
+                        logger.warning("Arabic audit failed; keeping the plain transcript: %s", exc)
+                        spans = []
+                    # Trim spans against segments already resolved in Phase B so only
+                    # un-canonicalized sub-intervals go to isolated audio re-transcription.
+                    if resolved_ids and spans:
+                        resolved_segments = [
+                            segment for segment in result.segments if int(segment.id) in resolved_ids
+                        ]
+                        spans = _trim_spans_around_resolved(spans, resolved_segments)
+
+                    if spans:
+                        report(
+                            "arabic_recover",
+                            0.86,
+                            f"Recovering Arabic recitation ({len(spans)})…",
+                        )
+
+                        async def transcribe_span(
+                            path: Path,
+                        ) -> transcriber.TranscriptionResult:
+                            if body.use_local_whisper:
+                                span_engine = engine if engine is not None else _engine_for(body)
+                                return await run_in_threadpool(
+                                    span_engine.transcribe,
+                                    path,
+                                    initial_prompt="",
+                                    language="ar",
+                                    vad_filter=True,
+                                    glossary=None,
+                                    auto_unload=False,
+                                    cancel_event=cancel_event,
                                 )
+                            if body.cloud is None:
+                                raise RuntimeError("Cloud STT config disappeared.")
+                            model = body.arabic_model or body.cloud.model
+                            try:
                                 return await transcriber.transcribe_cloud(
                                     path,
                                     base_url=body.cloud.base_url,
                                     api_key=body.cloud.api_key,
-                                    model=body.cloud.model,
+                                    model=model,
                                     language="ar",
                                     prompt=None,
                                     glossary=None,
                                     cancel_event=cancel_event,
                                 )
-                            raise
+                            except transcriber.TranscriptionError as exc:
+                                if body.arabic_model and body.arabic_model != body.cloud.model and (
+                                    "HTTP 400" in str(exc) or "HTTP 404" in str(exc) or "400" in str(exc) or "404" in str(exc)
+                                ):
+                                    logger.warning(
+                                        "Arabic STT model '%s' unavailable (%s); retrying with '%s'.",
+                                        body.arabic_model,
+                                        exc,
+                                        body.cloud.model,
+                                    )
+                                    return await transcriber.transcribe_cloud(
+                                        path,
+                                        base_url=body.cloud.base_url,
+                                        api_key=body.cloud.api_key,
+                                        model=body.cloud.model,
+                                        language="ar",
+                                        prompt=None,
+                                        glossary=None,
+                                        cancel_event=cancel_event,
+                                    )
+                                raise
 
-                    logger.info(
-                        "Arabic audit found %d candidate recitation span(s).", len(spans)
-                    )
-                    result.segments = await recitation.recover_arabic(
-                        wav_path=wav_path,
-                        segments=result.segments,
-                        spans=spans,
-                        transcribe_span=transcribe_span,
-                        cancel_event=cancel_event,
-                    )
-
-            if body.group_sentences:
-                report("grouping", 0.93, "Grouping subtitle sentences…")
-                thai_segments = [
-                    {
-                        "id": segment.id,
-                        "start": segment.start,
-                        "end": segment.end,
-                        "text": segment.text,
-                    }
-                    for segment in result.segments
-                    if segment.language != "ar" and segment.text.strip()
-                ]
-                sentence_map: dict[int, int] = {}
-                if provider is not None or decision_provider is not None:
-                    try:
-                        sentence_map = await analyzer.group_sentences_with_decision(
-                            segments=thai_segments,
-                            provider=provider,
-                            decision_provider=decision_provider,
+                        logger.info(
+                            "Arabic audit found %d candidate recitation span(s).", len(spans)
+                        )
+                        result.segments = await recitation.recover_arabic(
+                            wav_path=wav_path,
+                            segments=result.segments,
+                            spans=spans,
+                            transcribe_span=transcribe_span,
                             cancel_event=cancel_event,
                         )
-                    except analyzer.LLMError as exc:
-                        logger.warning(
-                            "Sentence grouping failed; leaving segments ungrouped: %s", exc
-                        )
-                        sentence_map = {}
-                else:
-                    # Offline editing: no model is configured, so the
-                    # deterministic pause/punctuation grouping still gives
-                    # Step 3 real sentence boundaries.
-                    starts, _ = analyzer.group_sentences_heuristic(thai_segments)
-                    sentence_map = analyzer.rebuild_sentence_map(thai_segments, starts)
-                if sentence_map:
-                    for segment in result.segments:
-                        if segment.id in sentence_map:
-                            segment.sentence_id = sentence_map[segment.id]
-        finally:
-            # 3.0 - release the warm model only after every span pass, and even
-            # when a client disconnect cancels the enrichment.
-            if engine is not None and auto_unload:
-                try:
-                    result.vram_unloaded = await _release_local_model(engine)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001 - unload must not fail Step 1
-                    logger.warning("Could not unload the transcription model: %s", exc)
 
-        transcript_id = uuid.uuid4().hex
-        _store_transcript(
-            TranscriptRecord(
-                transcript_id=transcript_id,
-                source_path=str(source),
-                duration=result.duration,
-                language=result.language,
-                segments=result.segments,
-                created_at=time.time(),
-                waveform_peaks=waveform_peaks,
+                if body.group_sentences:
+                    report("grouping", 0.93, "Grouping subtitle sentences…")
+                    thai_segments = [
+                        {
+                            "id": segment.id,
+                            "start": segment.start,
+                            "end": segment.end,
+                            "text": segment.text,
+                        }
+                        for segment in result.segments
+                        if segment.language != "ar" and segment.text.strip()
+                    ]
+                    sentence_map: dict[int, int] = {}
+                    if provider is not None or decision_provider is not None:
+                        try:
+                            sentence_map = await analyzer.group_sentences_with_decision(
+                                segments=thai_segments,
+                                provider=provider,
+                                decision_provider=decision_provider,
+                                cancel_event=cancel_event,
+                            )
+                        except analyzer.LLMError as exc:
+                            logger.warning(
+                                "Sentence grouping failed; using deterministic heuristic: %s",
+                                exc,
+                            )
+                            sentence_map = {}
+                    if not sentence_map and thai_segments:
+                        # Offline editing or failed model grouping: deterministic
+                        # pause/punctuation grouping still gives Step 3 real boundaries.
+                        starts, _ = analyzer.group_sentences_heuristic(thai_segments)
+                        sentence_map = analyzer.rebuild_sentence_map(thai_segments, starts)
+                    if sentence_map:
+                        for segment in result.segments:
+                            if segment.id in sentence_map:
+                                segment.sentence_id = sentence_map[segment.id]
+            finally:
+                _unmark_wav_active(wav_path)
+                if engine is not None and engine_leased:
+                    try:
+                        unloaded = await run_in_threadpool(
+                            transcriber.release_transcriber_lease,
+                            engine,
+                            unload=auto_unload,
+                        )
+                        if result is not None:
+                            result.vram_unloaded = unloaded
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - unload must not fail Step 1
+                        logger.warning("Could not unload the transcription model: %s", exc)
+
+            assert result is not None
+            transcript_id = uuid.uuid4().hex
+            await run_in_threadpool(
+                _store_transcript,
+                TranscriptRecord(
+                    transcript_id=transcript_id,
+                    source_path=str(source),
+                    duration=result.duration,
+                    language=result.language,
+                    segments=result.segments,
+                    created_at=time.time(),
+                    waveform_peaks=waveform_peaks,
+                ),
             )
-        )
-        transcript_stored = True
+            transcript_stored = True
+        finally:
+            if not transcript_stored:
+                cleanup_wav()
 
         return TranscribeResponse(
             transcript_id=transcript_id,
@@ -2546,10 +2755,8 @@ async def extract_and_transcribe(body: TranscribeRequest, request: Request) -> A
         return await _run_until_disconnected(
             request, lambda cancel_event: execute(cancel_event, None)
         )
-    except HTTPException as exc:
-        if exc.status_code == 499:
-            cleanup_wav()
-        raise
+    finally:
+        cleanup_wav()
 
 
 # --------------------------------------------------------------------------- #
@@ -2629,20 +2836,25 @@ async def discover_clips(body: DiscoverRequest, request: Request) -> Any:
     response_model=VerifyArabicResponse,
     summary="Uthmani spelling / Harakat verification (offline Qur'an corpus matching)",
 )
-async def verify_arabic(body: VerifyArabicRequest) -> VerifyArabicResponse:
+async def verify_arabic(request: Request, body: VerifyArabicRequest) -> VerifyArabicResponse:
     if body.lines is not None:
-        batch = await verify_service.verify_lines(
-            [
-                verify_service.VerifyLine(
-                    arabic_text=line.arabic_text,
-                    context_thai=line.context_thai,
-                    cue_id=line.cue_id,
-                )
-                for line in body.lines
-            ],
+        lines = [
+            verify_service.VerifyLine(
+                arabic_text=line.arabic_text,
+                context_thai=line.context_thai,
+                cue_id=line.cue_id,
+            )
+            for line in body.lines
+        ]
+        batch = await _run_until_disconnected(
+            request,
+            lambda cancel_event: verify_service.verify_lines(
+                lines, cancel_event=cancel_event
+            ),
         )
         return VerifyArabicResponse(
             model=batch.model,
+            source="quran" if batch.corpus_lines == len(batch.lines) and batch.lines else "unmatched",
             lines=[
                 VerifyArabicLineResult(**verify_service.outcome_payload(outcome))
                 for outcome in batch.lines
@@ -2699,8 +2911,16 @@ def _sanitize_filename(name: str, fallback: str = "file") -> str:
     return cleaned or fallback
 
 
+MAX_FONT_UPLOAD_BYTES = 50 * 1024 * 1024
+
+
 def _font_family(path: Path) -> tuple[str, str]:
-    """Read the font family/style names from the OpenType ``name`` table."""
+    """Read the font family/style names from the OpenType ``name`` table.
+
+    Prefers Windows Unicode English (platformID=3, langID=0x0409) and
+    typographic family/subfamily (nameID 16/17) over legacy nameID 1/2 so
+    resolved names match DirectWrite/libass.
+    """
     try:
         from fontTools.ttLib import TTFont  # type: ignore
 
@@ -2708,23 +2928,50 @@ def _font_family(path: Path) -> tuple[str, str]:
             name_table = font["name"]
 
             def lookup(name_id: int) -> str | None:
+                best: tuple[int, str] | None = None
                 for record in name_table.names:
                     if record.nameID != name_id:
                         continue
                     try:
-                        text = record.toUnicode()
+                        text = record.toUnicode().strip()
                     except Exception:
                         continue
-                    if text.strip():
-                        return text.strip()
-                return None
+                    if not text:
+                        continue
+                    if record.platformID == 3 and record.langID == 0x0409:
+                        score = 0
+                    elif record.platformID == 3:
+                        score = 1
+                    elif record.platformID == 0:
+                        score = 2
+                    else:
+                        score = 3
+                    if best is None or score < best[0]:
+                        best = (score, text)
+                        if score == 0:
+                            break
+                return best[1] if best is not None else None
 
-            family = lookup(1) or lookup(16) or path.stem
-            style = lookup(2) or lookup(17) or "Regular"
+            family = lookup(16) or lookup(1) or path.stem
+            style = lookup(17) or lookup(2) or "Regular"
             return family, style
     except Exception as exc:  # pragma: no cover - corrupt font files
         logger.warning("Could not read font metadata from %s: %s", path, exc)
         return path.stem, "Regular"
+
+
+def _atomic_copy_font(source: Path, destination: Path) -> None:
+    tmp = destination.with_name(f".{destination.name}.tmp.{uuid.uuid4().hex[:8]}")
+    try:
+        with source.open("rb") as src, tmp.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.replace(tmp, destination)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 def _import_font(source: Path, target_dir: Path) -> FontInfo:
@@ -2735,6 +2982,15 @@ def _import_font(source: Path, target_dir: Path) -> FontInfo:
         )
     if not source.is_file():
         raise HTTPException(status_code=400, detail=f"Font not found: {source}")
+    try:
+        size = source.stat().st_size
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"Cannot read font: {exc}") from exc
+    if size > MAX_FONT_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Font file '{source.name}' exceeds the 50 MB limit.",
+        )
 
     with source.open("rb") as handle:
         magic = handle.read(4)
@@ -2744,9 +3000,28 @@ def _import_font(source: Path, target_dir: Path) -> FontInfo:
         )
 
     target_dir.mkdir(parents=True, exist_ok=True)
-    destination = target_dir / _sanitize_filename(source.name)
+    sanitized = _sanitize_filename(source.name)
+    destination = target_dir / sanitized
     if source.resolve() != destination.resolve():
-        destination.write_bytes(source.read_bytes())
+        # If a distinct font already occupies the filename, disambiguate instead
+        # of silently clobbering it.
+        if destination.is_file():
+            import hashlib
+
+            def _sha256(path: Path) -> str:
+                h = hashlib.sha256()
+                with path.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(65536), b""):
+                        h.update(chunk)
+                return h.hexdigest()
+
+            if _sha256(destination) != _sha256(source):
+                stem = Path(sanitized).stem
+                suffix = Path(sanitized).suffix
+                digest8 = _sha256(source)[:8]
+                destination = target_dir / f"{stem}-{digest8}{suffix}"
+        if not destination.exists() or source.resolve() != destination.resolve():
+            _atomic_copy_font(source, destination)
 
     family, style = _font_family(destination)
     return FontInfo(
@@ -2763,7 +3038,7 @@ def _import_font(source: Path, target_dir: Path) -> FontInfo:
     summary="Copy .ttf/.otf fonts into backend/fonts and report family names",
 )
 async def import_fonts(request: Request) -> FontImportResponse:
-    content_type = request.headers.get("content-type", "")
+    content_type = request.headers.get("content-type", "").lower()
     sources: list[Path] = []
     uploads: list[StarletteUploadFile] = []
 
@@ -2776,7 +3051,7 @@ async def import_fonts(request: Request) -> FontImportResponse:
             raise HTTPException(
                 status_code=400, detail="No font files uploaded under field 'files'."
             )
-    else:
+    elif content_type.startswith("application/json"):
         try:
             payload = await request.json()
         except json.JSONDecodeError as exc:
@@ -2789,6 +3064,11 @@ async def import_fonts(request: Request) -> FontImportResponse:
                 detail=f"Invalid request body: {exc.errors()[0]['msg']}",
             ) from exc
         sources = [Path(item) for item in body.font_paths]
+    else:
+        raise HTTPException(
+            status_code=415,
+            detail="Expected multipart/form-data or application/json.",
+        )
 
     fonts_dir = config.fonts_dir()
     staging = config.work_dir() / "font_uploads" / uuid.uuid4().hex
@@ -2805,19 +3085,29 @@ async def import_fonts(request: Request) -> FontImportResponse:
                 )
             staging.mkdir(parents=True, exist_ok=True)
             temp = staging / _sanitize_filename(upload.filename or f"font{suffix}")
-            temp.write_bytes(await upload.read())
+            total_read = 0
+            with temp.open("wb") as handle:
+                while True:
+                    chunk = await upload.read(65536)
+                    if not chunk:
+                        break
+                    total_read += len(chunk)
+                    if total_read > MAX_FONT_UPLOAD_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"Font upload '{upload.filename}' exceeds the 50 MB limit.",
+                        )
+                    handle.write(chunk)
             sources.append(temp)
 
         for source in sources:
-            info = _import_font(source, fonts_dir)
+            info = await run_in_threadpool(_import_font, source, fonts_dir)
             imported.append(info)
             if info.family not in families:
                 families.append(info.family)
     finally:
         if staging.exists():
-            for child in staging.glob("*"):
-                child.unlink(missing_ok=True)
-            staging.rmdir()
+            shutil.rmtree(staging, ignore_errors=True)
 
     return FontImportResponse(
         imported_fonts=families,
@@ -2836,6 +3126,7 @@ class _PreparedClip:
     duration: float
     ass_path: Path | None
     srt_path: Path | None
+    srt_content: str | None
     output_path: Path
     inserts: tuple[renderer.InsertSpec, ...] = ()
 
@@ -2875,18 +3166,25 @@ def _output_directory(body: RenderBatchRequest, source: Path) -> Path:
     return _mkdir_checked(directory)
 
 
+_TEMPLATE_TOKEN_RE = re.compile(r"\{(LectureName|Title|Clip|Resolution|\d{2,3})\}")
+
+
 def _apply_template(template: str, *, index: int, title: str, source: Path, resolution: str) -> str:
-    rendered = template
-    rendered = rendered.replace("{LectureName}", source.stem)
-    rendered = rendered.replace("{Title}", _sanitize_filename(title, "clip"))
-    rendered = rendered.replace("{Clip}", f"{index + 1:02d}")
-    rendered = rendered.replace("{Resolution}", resolution)
-    # Generic zero-padded tokens: {01}, {001}, ...
-    rendered = re.sub(
-        r"\{(\d{2,3})\}",
-        lambda match: f"{index + 1:0{len(match.group(1))}d}",
-        rendered,
-    )
+    safe_title = _sanitize_filename(title, "clip")
+    values = {
+        "LectureName": source.stem,
+        "Title": safe_title,
+        "Clip": f"{index + 1:02d}",
+        "Resolution": resolution,
+    }
+
+    def _sub(match: re.Match[str]) -> str:
+        token = match.group(1)
+        if token in values:
+            return values[token]
+        return f"{index + 1:0{len(token)}d}"
+
+    rendered = _TEMPLATE_TOKEN_RE.sub(_sub, template)
     return _sanitize_filename(rendered, f"clip_{index + 1:02d}")
 
 
@@ -2901,8 +3199,16 @@ def _resolve_output_path(
     if clip.output_path:
         candidate = Path(clip.output_path)
         if candidate.is_absolute():
+            if not candidate.name:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid output path '{clip.output_path}': missing filename.",
+                )
             _mkdir_checked(candidate.parent)
-            return candidate.with_name(_sanitize_filename(candidate.name))
+            name = _sanitize_filename(candidate.name, f"clip_{index + 1:02d}")
+            if not name.lower().endswith(".mp4"):
+                name += ".mp4"
+            return candidate.with_name(name)
         name = _sanitize_filename(candidate.name)
     else:
         name = _apply_template(
@@ -2971,26 +3277,34 @@ def _style_from_spec(base: subtitle_gen.StyleConfig, spec: StyleSpec) -> subtitl
 
 
 def _unique_output_path(
-    output_path: Path, *, index: int, used_names: set[str]
+    output_path: Path, *, index: int, used_names: set[tuple[Path, str]] | set[str]
 ) -> Path:
-    """Duplicate-name guard mirroring ``src/lib/filenameTemplate.ts``.
+    """Case-insensitive duplicate-name guard scoped by parent directory.
 
-    Suffixes keep incrementing (``_01``, ``_02`` ...) until the name is genuinely
-    unused, so a clip titled ``Intro_03`` can never collide with a generated
-    ``Intro_03.mp4``.
+    Windows NTFS is case-insensitive, so ``Intro.mp4`` and ``intro.mp4`` in the
+    same folder must collide and receive ``_01``/``_02`` suffixes.
     """
-    if output_path.name not in used_names:
-        used_names.add(output_path.name)
+    parent = output_path.parent
+    key_lower = output_path.name.lower()
+
+    def _is_used(name: str) -> bool:
+        return (parent, name.lower()) in used_names or name.lower() in used_names
+
+    def _mark_used(name: str) -> None:
+        used_names.add((parent, name.lower()))  # type: ignore[arg-type]
+
+    if not _is_used(key_lower):
+        _mark_used(output_path.name)
         return output_path
 
     stem = output_path.stem
     suffix = output_path.suffix
     attempt = index + 1
     candidate = f"{stem}_{attempt:02d}{suffix}"
-    while candidate in used_names:
+    while _is_used(candidate):
         attempt += 1
         candidate = f"{stem}_{attempt:02d}{suffix}"
-    used_names.add(candidate)
+    _mark_used(candidate)
     return output_path.with_name(candidate)
 
 
@@ -2998,8 +3312,12 @@ def _cues_for_clip(clip: RenderClip, *, timebase: str) -> list[subtitle_gen.Cue]
     cues: list[subtitle_gen.Cue] = []
     for item in clip.subtitles:
         offset = clip.start if timebase == "source" else 0.0
+        if item.end <= offset:
+            continue
         start = max(0.0, item.start - offset)
         end = max(0.0, item.end - offset)
+        if end <= start:
+            continue
         cues.append(
             subtitle_gen.Cue(
                 start=start,
@@ -3009,6 +3327,18 @@ def _cues_for_clip(clip: RenderClip, *, timebase: str) -> list[subtitle_gen.Cue]
             )
         )
     return cues
+
+
+def _write_srt_atomic(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{uuid.uuid4().hex[:8]}")
+    try:
+        tmp.write_text(content, encoding="utf-8", newline="\n")
+        os.replace(tmp, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 def _prepare_clips(
@@ -3023,7 +3353,7 @@ def _prepare_clips(
     thai_style = _style_from_spec(default_thai, body.styles.thai)
 
     prepared: list[_PreparedClip] = []
-    used_names: set[str] = set()
+    used_names: set[tuple[Path, str]] = set()
 
     for index, clip in enumerate(body.clips):
         duration = round(clip.end - clip.start, 3)
@@ -3042,12 +3372,12 @@ def _prepare_clips(
             used_names=used_names,
         )
 
-        has_subtitles = any(cue.has_arabic() or cue.has_thai() for cue in cues)
         ass_path: Path | None = None
-        if has_subtitles:
-            ass_path = work / f"{stem}.ass"
-            subtitle_gen.write_ass(
-                ass_path,
+        has_subtitles = False
+        if any(cue.has_arabic() or cue.has_thai() for cue in cues):
+            candidate_ass = work / f"{stem}.ass"
+            ass_doc = subtitle_gen.write_ass(
+                candidate_ass,
                 cues=cues,
                 resolution=body.resolution,
                 arabic_style=arabic_style,
@@ -3055,12 +3385,22 @@ def _prepare_clips(
                 title=f"{body.project_name} - {clip.title or stem}",
                 clip_duration=duration,
             )
+            if ass_doc.cue_count > 0:
+                ass_path = candidate_ass
+                has_subtitles = True
+            else:
+                with contextlib.suppress(OSError):
+                    candidate_ass.unlink(missing_ok=True)
 
-        # The .srt sidecar ships next to the MP4 when subtitles exist, as toggled in Step 4.
+        # Defer .srt writing until after FFmpeg succeeds so cancelled/failed
+        # clips never leave orphaned sidecars in output_dir.
         srt_path: Path | None = None
+        srt_content: str | None = None
         if body.export_srt and has_subtitles:
-            srt_path = output_path.with_suffix(".srt")
-            subtitle_gen.write_srt(srt_path, cues, clip_duration=duration)
+            built_srt = subtitle_gen.build_srt(cues, clip_duration=duration)
+            if built_srt:
+                srt_path = output_path.with_suffix(".srt")
+                srt_content = built_srt
 
         inserts_for_clip: list[renderer.InsertSpec] = []
         for item in sorted(clip.inserts, key=lambda entry: (entry.start, entry.end)):
@@ -3098,6 +3438,7 @@ def _prepare_clips(
                 duration=duration,
                 ass_path=ass_path,
                 srt_path=srt_path,
+                srt_content=srt_content,
                 output_path=output_path,
                 inserts=tuple(inserts_for_clip),
             )
@@ -3115,11 +3456,14 @@ def _stream_batch(
     prepared: list[_PreparedClip],
     body: RenderBatchRequest,
     source: Path,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> Iterator[str]:
     total = len(prepared)
     started = time.monotonic()
     failures = 0
     last_overall = 0.0
+    nvenc_failed_in_batch = False
 
     yield _sse(
         "start",
@@ -3131,6 +3475,7 @@ def _stream_batch(
             "resolution": body.resolution,
             "framing": body.framing,
             "source_path": str(source),
+            "output_dir": str(prepared[0].output_path.parent) if prepared else "",
             "clips": [
                 {
                     "index": item.index,
@@ -3147,6 +3492,8 @@ def _stream_batch(
     )
 
     for position, item in enumerate(prepared):
+        if cancel_event is not None and cancel_event.is_set():
+            break
         render_job = renderer.RenderJob(
             source=source,
             output=item.output_path,
@@ -3156,14 +3503,16 @@ def _stream_batch(
             framing=body.framing,
             ass_path=item.ass_path,
             fonts_dir=config.fonts_dir(),
-            use_nvenc=body.use_nvenc,
+            use_nvenc=body.use_nvenc and not nvenc_failed_in_batch,
             inserts=item.inserts,
         )
 
         encoder = "unknown"
         try:
-            for update in renderer.render(render_job):
+            for update in renderer.render(render_job, cancel_event=cancel_event):
                 encoder = update.get("encoder", encoder)
+                if update.get("failed_encoder") == "h264_nvenc":
+                    nvenc_failed_in_batch = True
                 clip_progress = float(update.get("clip_progress", 0.0))
                 if not math.isfinite(clip_progress):
                     clip_progress = 0.0
@@ -3171,9 +3520,6 @@ def _stream_batch(
                 overall = min(1.0, max(last_overall, (position + clip_progress) / total))
                 last_overall = overall
                 stage = str(update.get("stage", "encoding"))
-                # Surface encoder fallbacks as their own event so the UI can
-                # toast "NVENC unavailable - using CPU" instead of silently
-                # mixing two encoders into the progress stream.
                 event_name = "fallback" if stage == "fallback" else "progress"
                 yield _sse(
                     event_name,
@@ -3192,6 +3538,8 @@ def _stream_batch(
                         "elapsed": round(time.monotonic() - started, 2),
                     },
                 )
+        except JobCancelled:
+            return
         except Exception as exc:
             failures += 1
             logger.exception("Clip %s failed", item.index)
@@ -3200,7 +3548,7 @@ def _stream_batch(
                 {
                     "job_id": job_id,
                     "status": "error",
-                    "progress": round(position / total, 4),
+                    "progress": round(last_overall, 4),
                     "clip_index": item.index,
                     "clip_count": total,
                     "detail": str(exc),
@@ -3209,12 +3557,19 @@ def _stream_batch(
             )
             continue
 
+        if item.srt_path is not None and item.srt_content is not None:
+            try:
+                _write_srt_atomic(item.srt_path, item.srt_content)
+            except OSError as exc:
+                logger.warning("Could not write SRT sidecar %s: %s", item.srt_path, exc)
+
+        last_overall = max(last_overall, (position + 1) / total)
         yield _sse(
             "clip_done",
             {
                 "job_id": job_id,
                 "status": "processing",
-                "progress": round((position + 1) / total, 4),
+                "progress": round(min(1.0, last_overall), 4),
                 "clip_index": item.index,
                 "clip_count": total,
                 "encoder": encoder,
@@ -3225,11 +3580,10 @@ def _stream_batch(
             },
         )
 
+    if cancel_event is not None and cancel_event.is_set():
+        return
+
     final_status = "completed" if failures == 0 else ("error" if failures == total else "completed")
-    try:
-        _prune_work_dir()
-    except Exception:  # noqa: BLE001
-        logger.exception("Post-render cache prune failed")
     yield _sse(
         "done",
         {
@@ -3245,23 +3599,81 @@ def _stream_batch(
     )
 
 
+async def _stream_batch_async(
+    request: Request,
+    job_id: str,
+    prepared: list[_PreparedClip],
+    body: RenderBatchRequest,
+    source: Path,
+) -> AsyncIterator[str]:
+    """Drive `_stream_batch` on a worker thread with active disconnect killing."""
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+    cancel_event = threading.Event()
+
+    def _produce() -> None:
+        try:
+            for frame in _stream_batch(
+                job_id, prepared, body, source, cancel_event=cancel_event
+            ):
+                if cancel_event.is_set():
+                    break
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(queue.put_nowait, frame)
+        except Exception:  # pragma: no cover - errors already yielded as clip_error
+            logger.exception("Render batch worker failed")
+        finally:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    worker = threading.Thread(target=_produce, name=f"render-{job_id[:8]}", daemon=True)
+    worker.start()
+
+    try:
+        while True:
+            if await request.is_disconnected():
+                cancel_event.set()
+                break
+            try:
+                frame = await asyncio.wait_for(queue.get(), timeout=0.5)
+            except TimeoutError:
+                continue
+            if frame is None:
+                break
+            yield frame
+    finally:
+        cancel_event.set()
+        threading.Thread(
+            target=lambda: _safe_prune_after_render(),
+            name="post-render-prune",
+            daemon=True,
+        ).start()
+
+
+def _safe_prune_after_render() -> None:
+    try:
+        _prune_work_dir()
+    except Exception:  # noqa: BLE001
+        logger.exception("Post-render cache prune failed")
+
+
 @app.post(
     "/render-batch",
     summary="Render clips with burned dual-style subtitles; streams SSE progress",
     response_class=StreamingResponse,
 )
-async def render_batch(body: RenderBatchRequest) -> StreamingResponse:
+async def render_batch(request: Request, body: RenderBatchRequest) -> StreamingResponse:
     if not config.ffmpeg_path():
         raise HTTPException(
             status_code=503,
             detail="ffmpeg.exe is not available to the sidecar.",
         )
-    source = _resolve_source(body)
+    source = await run_in_threadpool(_resolve_source, body)
     job_id = uuid.uuid4().hex
-    prepared = _prepare_clips(body, source, job_id)
+    prepared = await run_in_threadpool(_prepare_clips, body, source, job_id)
 
     return StreamingResponse(
-        _stream_batch(job_id, prepared, body, source),
+        _stream_batch_async(request, job_id, prepared, body, source),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -3310,18 +3722,22 @@ def _start_parent_watchdog() -> None:
         )
         try:
             renderer.terminate_active_processes()
+            transcriber.terminate_active_processes()
         except Exception:  # pragma: no cover - best effort on abrupt shutdown
             logger.exception("Could not terminate FFmpeg children on parent exit.")
         try:
             transcriber.get_transcriber().unload()
         except Exception:  # pragma: no cover - best effort on abrupt shutdown
             pass
+        with contextlib.suppress(Exception):
+            logging.shutdown()
         os._exit(0)
 
     threading.Thread(target=watch, name="parent-watchdog", daemon=True).start()
 
 
 def main() -> None:
+    global _BOUND_PORT
     import socket
     import uvicorn
 
@@ -3333,7 +3749,10 @@ def main() -> None:
         # socket.fromfd(fd, socket.AF_UNIX, ...) and AF_UNIX is unavailable,
         # which kills the sidecar immediately after the handshake line.
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((host, 0))
         sock.listen(2048)
         port = sock.getsockname()[1]
@@ -3351,9 +3770,7 @@ def main() -> None:
         sock = None
         server = None
 
-    # Unbuffered handshake so the Tauri shell can capture the bound port.
-    sys.stdout.write(f"TAFSEER_SIDECAR_READY:port={port}\n")
-    sys.stdout.flush()
+    _BOUND_PORT = port
 
     logger.info(
         "%s %s starting on http://%s:%s (ffmpeg=%s, fonts=%s, work=%s)",

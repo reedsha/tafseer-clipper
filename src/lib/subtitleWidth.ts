@@ -44,8 +44,11 @@ function getMeasureContext(): CanvasRenderingContext2D | null {
 }
 
 function cssFamily(fontFamily: string): string {
-  return fontFamily.includes(" ") ? `"${fontFamily}"` : fontFamily;
+  const escaped = fontFamily.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  return `"${escaped}"`;
 }
+
+const advanceCache = new Map<string, number>();
 
 /** Width of one average Thai character at `fontSizePx`, in `.ass` pixels. */
 export function thaiAdvancePx(
@@ -56,10 +59,16 @@ export function thaiAdvancePx(
   const fallback = Math.max(0, fontSizePx) * FALLBACK_ADVANCE_RATIO;
   const context = getMeasureContext();
   if (!context || !Number.isFinite(fontSizePx) || fontSizePx <= 0) return fallback;
+  const cacheKey = `${fontFamily}|${fontSizePx}|${bold ? 1 : 0}`;
+  const cached = advanceCache.get(cacheKey);
+  if (cached !== undefined) return cached;
   context.font = `${bold ? "bold " : ""}${fontSizePx}px ${cssFamily(fontFamily)}`;
   const width = context.measureText(SAMPLE).width;
   if (!Number.isFinite(width) || width <= 0) return fallback;
-  return width / SAMPLE.length;
+  const value = width / SAMPLE.length;
+  if (advanceCache.size > 128) advanceCache.clear();
+  advanceCache.set(cacheKey, value);
+  return value;
 }
 
 /** The `.ass` text column the Thai line is centred inside. */

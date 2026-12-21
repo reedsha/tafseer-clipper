@@ -65,6 +65,7 @@ export function InsertOverlayBox({
   onCommitRect,
 }: InsertOverlayBoxProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const backdropCanvasRef = useRef<HTMLCanvasElement>(null);
   const dragRef = useRef<BoxDragState | null>(null);
   const commitRef = useRef(onCommitRect);
   const [drag, setDrag] = useState<BoxDragState | null>(null);
@@ -75,6 +76,7 @@ export function InsertOverlayBox({
   const sessionId = useProjectStore((state) => state.project?.id ?? null);
   const [src, setSrc] = useState<string | null>(null);
   useEffect(() => {
+    setSrc(null);
     let cancelled = false;
     void (async () => {
       const absolute = await resolveInsertPath(sessionId, insert.path);
@@ -123,7 +125,17 @@ export function InsertOverlayBox({
         video.currentTime = target;
       }
     }
-  }, [clipTime, insert.kind, insert.muted, insert.sourceDuration, insert.sourceStart, insert.start, playbackRate, playing, src]);
+
+    if (insert.fit === "blur-fill") {
+      const canvas = backdropCanvasRef.current;
+      if (canvas && video.readyState >= 2) {
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        }
+      }
+    }
+  }, [clipTime, insert.fit, insert.kind, insert.muted, insert.sourceDuration, insert.sourceStart, insert.start, playbackRate, playing, src]);
 
   const dragging = drag !== null;
 
@@ -209,10 +221,12 @@ export function InsertOverlayBox({
 
   const rect = drag ? drag.draftRect : insert.rect;
   const fade = insert.fade ?? 0;
+  const dur = Math.max(0.05, insert.end - insert.start);
   let opacity = 1;
-  if (fade > 0) {
-    const fadeIn = clamp((clipTime - insert.start) / fade, 0, 1);
-    const fadeOut = clamp((insert.end - clipTime) / fade, 0, 1);
+  if (fade > 0 && dur >= 0.1) {
+    const fadeD = Math.min(fade, dur / 2);
+    const fadeIn = clamp((clipTime - insert.start) / fadeD, 0, 1);
+    const fadeOut = clamp((insert.end - clipTime) / fadeD, 0, 1);
     opacity = Math.min(fadeIn, fadeOut);
   }
 
@@ -262,7 +276,7 @@ export function InsertOverlayBox({
         <div
           className={cn(
             "relative size-full overflow-hidden",
-            insert.fit === "contain" ? "bg-transparent" : "bg-black",
+            insert.fit === "blur-fill" ? "bg-black" : "bg-transparent",
           )}
         >
           {src && !loadFailed ? (
@@ -288,11 +302,10 @@ export function InsertOverlayBox({
             ) : (
               <>
                 {insert.fit === "blur-fill" ? (
-                  <video
-                    src={src}
-                    muted
-                    playsInline
-                    preload="metadata"
+                  <canvas
+                    ref={backdropCanvasRef}
+                    width={160}
+                    height={90}
                     aria-hidden
                     data-insert-video="backdrop"
                     className="pointer-events-none absolute inset-0 size-full scale-110 object-cover blur-2xl"
@@ -306,6 +319,22 @@ export function InsertOverlayBox({
                   preload="auto"
                   aria-label={`Insert video ${insert.name}`}
                   data-insert-video="true"
+                  onLoadedData={() => {
+                    if (insert.fit !== "blur-fill") return;
+                    const video = videoRef.current;
+                    const canvas = backdropCanvasRef.current;
+                    if (!video || !canvas) return;
+                    const ctx = canvas.getContext("2d");
+                    if (ctx) ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+                  }}
+                  onSeeked={() => {
+                    if (insert.fit !== "blur-fill") return;
+                    const video = videoRef.current;
+                    const canvas = backdropCanvasRef.current;
+                    if (!video || !canvas) return;
+                    const ctx = canvas.getContext("2d");
+                    if (ctx) ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+                  }}
                   onLoadedMetadata={() => {
                     const video = videoRef.current;
                     if (!video) return;
@@ -333,21 +362,50 @@ export function InsertOverlayBox({
             aria-label="Insert transform handles"
             className="pointer-events-none absolute inset-0 border border-foreground/80 shadow-[0_0_0_1px_rgba(0,0,0,0.45)]"
           >
-            {HANDLES.map((handle) => (
-              <span
-                key={handle.id}
-                role="slider"
-                aria-label={handle.label}
-                aria-valuenow={Math.round(rect.width * 100)}
-                data-insert-rect-handle={handle.id}
-                onClick={(event) => event.stopPropagation()}
-                onPointerDown={(event) => beginBoxDrag(event, handle.id)}
-                className={cn(
-                  "pointer-events-auto absolute size-2.5 rounded-[2px] border border-background bg-foreground shadow-sm",
-                  handle.className,
-                )}
-              />
-            ))}
+            {HANDLES.map((handle) => {
+              const verticalOnly = handle.id === "n" || handle.id === "s";
+              const nowValue = Math.round((verticalOnly ? rect.height : rect.width) * 100);
+              return (
+                <span
+                  key={handle.id}
+                  tabIndex={0}
+                  role="slider"
+                  aria-label={handle.label}
+                  aria-valuemin={5}
+                  aria-valuemax={100}
+                  aria-valuenow={nowValue}
+                  data-insert-rect-handle={handle.id}
+                  onClick={(event) => event.stopPropagation()}
+                  onPointerDown={(event) => beginBoxDrag(event, handle.id)}
+                  onKeyDown={(event) => {
+                    if (!interactive) return;
+                    const step = event.shiftKey ? 0.05 : 0.01;
+                    let dx = 0;
+                    let dy = 0;
+                    if (event.key === "ArrowLeft") dx = -step;
+                    else if (event.key === "ArrowRight") dx = step;
+                    else if (event.key === "ArrowUp") dy = -step;
+                    else if (event.key === "ArrowDown") dy = step;
+                    else return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const result = computeRectDrag({
+                      originRect: insert.rect,
+                      handle: handle.id,
+                      dxNorm: dx,
+                      dyNorm: dy,
+                      lockAspect: !event.shiftKey,
+                      frameAspect: Math.max(1, frameWidth) / Math.max(1, frameHeight),
+                    });
+                    commitRef.current?.(insert.id, result.rect);
+                  }}
+                  className={cn(
+                    "pointer-events-auto absolute size-2.5 rounded-[2px] border border-background bg-foreground shadow-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring",
+                    handle.className,
+                  )}
+                />
+              );
+            })}
           </div>
         ) : null}
       </div>

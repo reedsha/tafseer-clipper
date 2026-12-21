@@ -40,13 +40,19 @@ export type StyleOverride = Partial<AssStyle> & { verticalOffset?: number };
 export type SubtitleLine = "arabic" | "thai";
 
 /**
- * `StyleSpec.margin_v` is capped at 1000 by the sidecar, and the Harakat
- * padding adds a few pixels on top, so leave headroom before that ceiling.
+ * `StyleSpec.margin_v` is capped at 1000 by the sidecar; also respect the
+ * resolution height so 16:9 captions stay inside the frame.
  */
 const MAX_MARGIN_V = 900;
 
-function clampMarginV(value: number): number {
-  return Math.min(MAX_MARGIN_V, Math.max(0, Math.round(value)));
+function maxMarginVFor(resolution?: Resolution): number {
+  if (!resolution) return MAX_MARGIN_V;
+  const play = ASS_RESOLUTIONS[resolution];
+  return Math.min(MAX_MARGIN_V, Math.max(60, play.height - 80));
+}
+
+function clampMarginV(value: number, resolution?: Resolution): number {
+  return Math.min(maxMarginVFor(resolution), Math.max(0, Math.round(value)));
 }
 
 /**
@@ -60,7 +66,7 @@ export function clampVerticalOffset(
   offset: number,
 ): number {
   const base = defaultAssStyles(resolution)[kind].marginV;
-  return clampMarginV(base + offset) - base;
+  return clampMarginV(base + offset, resolution) - base;
 }
 
 /** Increment a line's offset by `delta` export pixels, staying inside the frame. */
@@ -122,7 +128,7 @@ export function resolveAssStyles(
             bold: override.bold ?? target.bold,
             outline: override.outline ?? target.outline,
             shadow: override.shadow ?? target.shadow,
-            marginV: clampMarginV(anchor + offset),
+            marginV: clampMarginV(anchor + offset, resolution),
             marginL: override.marginL ?? target.marginL,
             marginR: override.marginR ?? target.marginR,
             lineHeightPad: override.lineHeightPad ?? target.lineHeightPad,
@@ -172,11 +178,15 @@ export function stylesOverlap(
   thaiLines = 1,
   arabicLines = 1,
 ): { overlaps: boolean; gap: number } {
+  const thaiPadShift =
+    thai.lineHeightPad > 1 ? Math.round(((thai.lineHeightPad - 1) * thai.size) / 2) : 0;
+  const arabicPadShift =
+    arabic.lineHeightPad > 1 ? Math.round(((arabic.lineHeightPad - 1) * arabic.size) / 2) : 0;
   const thaiHeight = thai.size * thai.lineHeightPad * Math.max(1, thaiLines);
   const arabicHeight = arabic.size * arabic.lineHeightPad * Math.max(1, arabicLines);
-  const thaiBottom = thai.marginV;
+  const thaiBottom = thai.marginV + thaiPadShift;
   const thaiTop = thaiBottom + thaiHeight;
-  const arabicBottom = arabic.marginV;
+  const arabicBottom = arabic.marginV + arabicPadShift;
   const arabicTop = arabicBottom + arabicHeight;
   // Positive gap means the two blocks are separated; negative gap is overlap in px.
   const gap = Math.max(arabicBottom - thaiTop, thaiBottom - arabicTop);
