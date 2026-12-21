@@ -11,6 +11,13 @@ Conventional Commit into `main`, and a `chore(release): vX.Y.Z` pull request
 appears that bumps every version anchor and regenerates this file. Merging that
 pull request creates the `vX.Y.Z` tag and starts the Windows release build.
 
+## [1.2.6](https://github.com/reedsha/tafseer-clipper/compare/v1.2.5...v1.2.6) (2026-12-21)
+
+
+### Bug Fixes
+
+* **shell:** keep style-src unsafe-inline working under Tauri CSP ([e24c088](https://github.com/reedsha/tafseer-clipper/commit/e24c0883d6a86091593194087c7ffdfdb25dc5f1))
+
 ## [1.2.5](https://github.com/reedsha/tafseer-clipper/compare/v1.2.4...v1.2.5) (2026-12-21)
 
 
