@@ -71,6 +71,8 @@ export interface MigrationPlan {
   /** Sources that hold an older copy of a session already chosen from a newer one. */
   superseded: string[];
   unreadable: Array<{ source: string; reason: string }>;
+  /** Transient folder/file read failures that should keep migration retryable. */
+  readErrors: Array<{ source: string; reason: string }>;
 }
 
 /**
@@ -82,10 +84,15 @@ export function planLegacyMigration(candidates: LegacyCandidate[]): MigrationPla
   const best = new Map<string, { candidate: LegacyCandidate; project: ProjectData }>();
   const superseded: string[] = [];
   const unreadable: MigrationPlan["unreadable"] = [];
+  const readErrors: MigrationPlan["readErrors"] = [];
 
   for (const candidate of candidates) {
     if (candidate.text === null) {
-      unreadable.push({ source: candidate.source, reason: candidate.readError ?? "could not be read" });
+      const reason = candidate.readError ?? "could not be read";
+      if (candidate.readError) {
+        readErrors.push({ source: candidate.source, reason });
+      }
+      unreadable.push({ source: candidate.source, reason });
       continue;
     }
     let project: ProjectData;
@@ -115,7 +122,7 @@ export function planLegacyMigration(candidates: LegacyCandidate[]): MigrationPla
     }
   }
 
-  return { chosen: [...best.values()], superseded, unreadable };
+  return { chosen: [...best.values()], superseded, unreadable, readErrors };
 }
 
 function isNewerCopy(
@@ -158,7 +165,11 @@ export async function runLegacyMigration(
     kept: [],
     superseded: [...plan.superseded],
     unreadable: [...plan.unreadable],
-    failed: [],
+    failed: plan.readErrors.map((item) => ({
+      projectId: item.source,
+      source: item.source,
+      reason: item.reason,
+    })),
     layoutComplete: false,
   };
 

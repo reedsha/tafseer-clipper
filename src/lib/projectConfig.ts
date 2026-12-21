@@ -19,6 +19,7 @@ import {
   DEFAULT_SUBTITLE_MAX_LINES,
   DEFAULT_THAI_STYLE,
 } from "./projectDefaults";
+import { coerceToRange, NUMERIC_LIMITS } from "./settingsLimits";
 import type { ProjectConfig, ProjectData, ProjectStyle } from "./projectTypes";
 
 /**
@@ -134,19 +135,47 @@ function str(value: unknown, fallback: string): string {
   return typeof value === "string" ? value : fallback;
 }
 
-function normalizeStyle(raw: unknown, fallback: ProjectStyle): ProjectStyle {
+function hexColor(value: unknown, fallback: string): string {
+  return typeof value === "string" && /^#[0-9a-fA-F]{6}$/.test(value.trim())
+    ? value.trim().toUpperCase()
+    : fallback;
+}
+
+function normalizeStyle(raw: unknown, fallback: ProjectStyle, isArabic: boolean): ProjectStyle {
   if (!isRecord(raw)) return { ...fallback };
+  const fontSizeLimit = isArabic ? NUMERIC_LIMITS.arabicFontSize : NUMERIC_LIMITS.thaiFontSize;
+  const outlineLimit = isArabic
+    ? NUMERIC_LIMITS.arabicOutlineWidth
+    : NUMERIC_LIMITS.thaiOutlineWidth;
   return {
     fontFamily: str(raw.fontFamily, fallback.fontFamily),
-    fontSize: num(raw.fontSize, fallback.fontSize),
-    color: str(raw.color, fallback.color),
-    outlineWidth: num(raw.outlineWidth, fallback.outlineWidth),
-    outlineColor: str(raw.outlineColor, fallback.outlineColor),
-    boxOpacity: num(raw.boxOpacity, fallback.boxOpacity),
+    fontSize: coerceToRange(num(raw.fontSize, fallback.fontSize), fallback.fontSize, fontSizeLimit),
+    color: hexColor(raw.color, fallback.color),
+    outlineWidth: coerceToRange(
+      num(raw.outlineWidth, fallback.outlineWidth),
+      fallback.outlineWidth,
+      outlineLimit,
+    ),
+    outlineColor: hexColor(raw.outlineColor, fallback.outlineColor),
+    boxOpacity: coerceToRange(
+      num(raw.boxOpacity, fallback.boxOpacity),
+      fallback.boxOpacity,
+      NUMERIC_LIMITS.boxOpacity,
+    ),
     bold: typeof raw.bold === "boolean" ? raw.bold : fallback.bold,
-    verticalOffset: num(raw.verticalOffset, fallback.verticalOffset),
+    verticalOffset: coerceToRange(
+      num(raw.verticalOffset, fallback.verticalOffset),
+      fallback.verticalOffset,
+      NUMERIC_LIMITS.verticalOffset,
+    ),
     ...(typeof raw.lineHeightPad === "number" && Number.isFinite(raw.lineHeightPad)
-      ? { lineHeightPad: raw.lineHeightPad }
+      ? {
+          lineHeightPad: coerceToRange(
+            raw.lineHeightPad,
+            fallback.lineHeightPad ?? 1.2,
+            NUMERIC_LIMITS.arabicLineHeightPad,
+          ),
+        }
       : fallback.lineHeightPad !== undefined
         ? { lineHeightPad: fallback.lineHeightPad }
         : {}),
@@ -158,7 +187,7 @@ function normalizeArabicStyle(
   raw: unknown,
   fallback: ProjectStyle & { lineHeightPad: number },
 ): ProjectStyle & { lineHeightPad: number } {
-  const style = normalizeStyle(raw, fallback);
+  const style = normalizeStyle(raw, fallback, true);
   return { ...style, lineHeightPad: style.lineHeightPad ?? fallback.lineHeightPad };
 }
 
@@ -188,10 +217,18 @@ export function normalizeProjectConfig(
   }
   return {
     arabic: normalizeArabicStyle(raw.arabic, fallback.arabic),
-    thai: normalizeStyle(raw.thai, fallback.thai),
-    cutBufferSeconds: num(raw.cutBufferSeconds, fallback.cutBufferSeconds),
+    thai: normalizeStyle(raw.thai, fallback.thai, false),
+    cutBufferSeconds: coerceToRange(
+      num(raw.cutBufferSeconds, fallback.cutBufferSeconds),
+      fallback.cutBufferSeconds,
+      NUMERIC_LIMITS.cutBufferSeconds,
+    ),
     autoPad: typeof raw.autoPad === "boolean" ? raw.autoPad : fallback.autoPad,
-    maxCharsPerLine: num(raw.maxCharsPerLine, fallback.maxCharsPerLine),
+    maxCharsPerLine: coerceToRange(
+      num(raw.maxCharsPerLine, fallback.maxCharsPerLine),
+      fallback.maxCharsPerLine,
+      NUMERIC_LIMITS.maxCharsPerLine,
+    ),
     subtitleMaxLines: raw.subtitleMaxLines === 1 ? 1 : 2,
     language: str(raw.language, fallback.language),
     glossary,

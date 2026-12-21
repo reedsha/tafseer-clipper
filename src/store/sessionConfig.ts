@@ -6,6 +6,8 @@
  * so it follows the globals — the old behavior, unchanged.
  */
 
+import { useMemo } from "react";
+
 import { useSettingsStore } from "@/store/settingsStore";
 import { useProjectStore } from "@/store/projectStore";
 import { seedProjectConfig } from "@/lib/projectConfig";
@@ -13,23 +15,28 @@ import type { ProjectConfig, ProjectStyle } from "@/lib/projectTypes";
 
 /** The settings the open session actually uses. */
 export function useSessionConfig(): ProjectConfig {
-  const project = useProjectStore((state) => state.project);
+  const projectConfig = useProjectStore((state) => state.project?.config);
   const arabic = useSettingsStore((state) => state.arabic);
   const thai = useSettingsStore((state) => state.thai);
   const editor = useSettingsStore((state) => state.editor);
   const glossary = useSettingsStore((state) => state.glossary);
 
-  if (project?.config) return project.config;
-  return seedProjectConfig({
-    arabic,
-    thai,
-    cutBufferSeconds: editor.cutBufferSeconds,
-    autoPad: editor.autoPad,
-    maxCharsPerLine: editor.maxCharsPerLine,
-    subtitleMaxLines: editor.subtitleMaxLines,
-    language: editor.language,
-    glossary: glossary.map((entry) => ({ ...entry })),
-  });
+  const fallback = useMemo(
+    () =>
+      seedProjectConfig({
+        arabic,
+        thai,
+        cutBufferSeconds: editor.cutBufferSeconds,
+        autoPad: editor.autoPad,
+        maxCharsPerLine: editor.maxCharsPerLine,
+        subtitleMaxLines: editor.subtitleMaxLines,
+        language: editor.language,
+        glossary: glossary.map((entry) => ({ ...entry })),
+      }),
+    [arabic, thai, editor, glossary],
+  );
+
+  return projectConfig ?? fallback;
 }
 
 /**
@@ -49,39 +56,41 @@ export function useEditableConfig(): {
   scopedToSession: boolean;
 } {
   const config = useSessionConfig();
-  const project = useProjectStore((state) => state.project);
-  const updateProjectConfig = useProjectStore((state) => state.updateProjectConfig);
-  const updateArabicGlobally = useSettingsStore((state) => state.updateArabic);
-  const updateThaiGlobally = useSettingsStore((state) => state.updateThai);
-  const updateEditorGlobally = useSettingsStore((state) => state.updateEditor);
-
-  const scoped = Boolean(project);
+  const scoped = useProjectStore((state) => Boolean(state.project));
 
   function update(patch: Partial<ProjectConfig>): void {
+    const settings = useSettingsStore.getState();
     // The defaults always follow: they seed the next session.
-    const editorPatch: Parameters<typeof updateEditorGlobally>[0] = {};
+    const editorPatch: Parameters<typeof settings.updateEditor>[0] = {};
     if (patch.cutBufferSeconds !== undefined) editorPatch.cutBufferSeconds = patch.cutBufferSeconds;
     if (patch.autoPad !== undefined) editorPatch.autoPad = patch.autoPad;
     if (patch.maxCharsPerLine !== undefined) editorPatch.maxCharsPerLine = patch.maxCharsPerLine;
     if (patch.subtitleMaxLines !== undefined) editorPatch.subtitleMaxLines = patch.subtitleMaxLines;
     if (patch.language !== undefined) editorPatch.language = patch.language;
-    if (Object.keys(editorPatch).length > 0) updateEditorGlobally(editorPatch);
-    if (project) updateProjectConfig(patch);
+    if (Object.keys(editorPatch).length > 0) settings.updateEditor(editorPatch);
+    const projectStore = useProjectStore.getState();
+    if (projectStore.project) projectStore.updateProjectConfig(patch);
   }
 
   return {
     config,
     update,
     updateArabic: (patch) => {
-      updateArabicGlobally(patch);
-      if (project) {
-        updateProjectConfig({ arabic: { ...config.arabic, ...patch } });
+      const settings = useSettingsStore.getState();
+      settings.updateArabic(patch);
+      const projectStore = useProjectStore.getState();
+      if (projectStore.project) {
+        const latest = projectStore.project.config?.arabic ?? settings.arabic;
+        projectStore.updateProjectConfig({ arabic: { ...latest, ...patch } });
       }
     },
     updateThai: (patch) => {
-      updateThaiGlobally(patch);
-      if (project) {
-        updateProjectConfig({ thai: { ...config.thai, ...patch } });
+      const settings = useSettingsStore.getState();
+      settings.updateThai(patch);
+      const projectStore = useProjectStore.getState();
+      if (projectStore.project) {
+        const latest = projectStore.project.config?.thai ?? settings.thai;
+        projectStore.updateProjectConfig({ thai: { ...latest, ...patch } });
       }
     },
     scopedToSession: scoped,

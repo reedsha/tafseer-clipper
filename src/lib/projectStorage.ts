@@ -53,6 +53,8 @@ class ProjectStorage {
   private indexReady = false;
   /** Sessions written while boot was still reading the folders. */
   private readonly bootTouched = new Map<string, ProjectData>();
+  /** Sessions trashed while boot was still reading the folders. */
+  private readonly bootDeleted = new Set<string>();
   private lastMigration: MigrationReport | null = null;
   /**
    * The open session has edits that have not been handed to the writer yet.
@@ -60,26 +62,14 @@ class ProjectStorage {
    * of dropping the edits.
    */
   private unsaved = false;
-  /**
-   * Fallbacks for merges whose session has no folder on disk. Stored as a queue
-   * per session so multiple finishing jobs never overwrite earlier callbacks.
-   */
-  private readonly droppedMerges = new Map<string, Array<() => void>>();
 
   constructor() {
     this.queue = createSessionWriteQueue({
       write: (project) => this.persist(project),
-      // A merge for a session that is not open reads that session's state from
-      // disk first, so the change is applied to the real session and not to a
-      // stale in-memory copy.
+      // A merge for a session that is not open reads that session's gate from
+      // disk first, avoiding reloading large transcript/peaks payloads.
       load: (projectId) => this.readForMerge(projectId),
-      onDropped: (projectId) => {
-        const fallbacks = this.droppedMerges.get(projectId) ?? [];
-        this.droppedMerges.delete(projectId);
-        for (const fallback of fallbacks) fallback();
-      },
       onSaved: (projectId, savedAt, project) => {
-        this.droppedMerges.delete(projectId);
         this.emit({ type: "saved", projectId, savedAt, project });
       },
       onFailed: (projectId, error) =>
@@ -122,28 +112,24 @@ class ProjectStorage {
     merge: (project: ProjectData) => ProjectData,
     onMissing?: () => void,
   ): void {
-    // The fallback is registered before the merge is queued, so a drop can
-    // never race ahead of it.
-    if (onMissing) {
-      const list = this.droppedMerges.get(projectId) ?? [];
-      list.push(onMissing);
-      this.droppedMerges.set(projectId, list);
-    }
-    this.queue.enqueueMerge(projectId, (project) => {
-      const next = merge(project);
-      if (next === project) return project;
-      // The session changed, so its activity clock moves: the sidebar groups
-      // work by when the editor last touched the session.
-      const now = Date.now();
-      return { ...next, updatedAt: now, lastActivityAt: now };
-    });
+    this.queue.enqueueMerge(
+      projectId,
+      (project) => {
+        const next = merge(project);
+        if (next === project) return project;
+        // The session changed, so its activity clock moves: the sidebar groups
+        // work by when the editor last touched the session.
+        const now = Date.now();
+        return { ...next, updatedAt: now, lastActivityAt: now };
+      },
+      onMissing,
+    );
   }
 
-  /** Read a session for a merge, without the transcript attached. */
+  /** Read a session's gate for a background merge without reloading the transcript. */
   private async readForMerge(projectId: string): Promise<ProjectData | null> {
     const disk = await this.disk();
-    const loaded = await disk.readSession(projectId);
-    return loaded ? loaded.project : null;
+    return disk.readGateProject(projectId);
   }
 
   pending(): number {
@@ -184,6 +170,7 @@ class ProjectStorage {
   async trash(projectId: string, name: string): Promise<boolean> {
     await this.queue.drop(projectId);
     this.bootTouched.delete(projectId);
+    if (!this.indexReady) this.bootDeleted.add(projectId);
     const disk = await this.disk();
     const removed = await disk.trashSession(projectId, name, Date.now());
     if (this.indexReady && this.index.entries[projectId]) {
@@ -256,20 +243,11 @@ class ProjectStorage {
         this.lastMigration = await this.migrate(disk, marker, customFolder);
       }
       if ((marker.layoutVersion ?? 0) >= LAYOUT_VERSION) {
-        // Migration is done: after the grace window the originals move aside and
-        // are eventually purged. Session folders are never touched here.
-        const folders = [disk.root];
-        const folder = customFolder.trim();
-        if (folder && !samePath(folder, disk.root)) {
-          try {
-            await grantFolderScope(folder);
-            folders.push(folder);
-          } catch {
-            /* Unreachable folder: nothing to retire there. */
-          }
-        }
+        // Migration is done: after the grace window the originals inside the
+        // managed projects root move aside and are eventually purged. External
+        // user folders are left untouched (we no longer expand fs scope to them).
         await disk.retireLegacyFiles(
-          folders,
+          [disk.root],
           Date.now(),
           undefined,
           new Set(Object.keys(marker.migrated)),
@@ -286,9 +264,14 @@ class ProjectStorage {
       /* The scan failed: keep the cached index rather than dropping entries. */
     }
     for (const [projectId, project] of this.bootTouched) {
+      if (this.bootDeleted.has(projectId)) continue;
       index.entries[projectId] = entryFromProject(project, await disk.gateMtime(projectId));
     }
+    for (const deletedId of this.bootDeleted) {
+      delete index.entries[deletedId];
+    }
     this.bootTouched.clear();
+    this.bootDeleted.clear();
     this.index = index;
     this.indexReady = true;
     await this.writeIndexSafely(disk);
@@ -406,8 +389,14 @@ async function collectLegacyCandidates(
   const folder = customFolder.trim();
   if (folder && !samePath(folder, disk.root)) {
     try {
-      await grantFolderScope(folder);
-      candidates.push(...(await disk.readLegacyFolder(folder)));
+      const entries = await readLegacyTafseerFolder(folder);
+      for (const entry of entries) {
+        candidates.push({
+          source: `disk:${entry.path}`,
+          kind: "disk",
+          text: entry.text,
+        });
+      }
     } catch (error) {
       candidates.push({
         source: `disk:${folder}`,
@@ -436,10 +425,16 @@ function journalCandidates(): LegacyCandidate[] {
   return candidates;
 }
 
-/** Allow the webview to read a user-chosen legacy folder for this session. */
-async function grantFolderScope(folder: string): Promise<void> {
+interface LegacyFolderEntry {
+  name: string;
+  path: string;
+  text: string;
+}
+
+/** Read top-level `.tafseer` files from a user-chosen legacy folder without expanding FS scope. */
+async function readLegacyTafseerFolder(folder: string): Promise<LegacyFolderEntry[]> {
   const { invoke } = await import("@tauri-apps/api/core");
-  await invoke("grant_project_folder_scope", { folderPath: folder });
+  return invoke<LegacyFolderEntry[]>("read_legacy_tafseer_folder", { folderPath: folder });
 }
 
 function samePath(a: string, b: string): boolean {
@@ -447,14 +442,21 @@ function samePath(a: string, b: string): boolean {
   return normalize(a) === normalize(b);
 }
 
+let pendingReportChain: Promise<void> = Promise.resolve();
+let lastReportedPending: number | null = null;
+
 async function reportPendingToShell(count: number): Promise<void> {
-  if (!isDesktopRuntime()) return;
-  try {
-    const { invoke } = await import("@tauri-apps/api/core");
-    await invoke("set_pending_saves", { count });
-  } catch {
-    /* Older shells lack the command; the window then closes as it always did. */
-  }
+  if (!isDesktopRuntime() || lastReportedPending === count) return;
+  lastReportedPending = count;
+  pendingReportChain = pendingReportChain.then(async () => {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("set_pending_saves", { count });
+    } catch {
+      /* Older shells lack the command; the window then closes as it always did. */
+    }
+  });
+  await pendingReportChain;
 }
 
 function describeError(error: unknown): string {

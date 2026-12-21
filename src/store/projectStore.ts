@@ -26,6 +26,7 @@ import {
   isFullVideoClip,
   resolutionForDimensions,
 } from "@/lib/clipMath";
+import { MIN_INSERT_SECONDS } from "@/lib/insertTiming";
 import {
   deleteAutosave,
   isDesktopRuntime,
@@ -269,9 +270,9 @@ export function rebaseCuesForClip(
   for (const cue of cues) {
     const rawStart = cue.start + delta;
     const rawEnd = cue.end + delta;
-    // Drop cues completely shifted before the new in-point or past the new end
-    // instead of stacking them all onto [0, 0.05].
-    if (rawEnd <= 0 || rawStart >= duration) continue;
+    // Drop cues completely shifted before the new in-point, past the new end,
+    // or clipped to a sub-frame sliver (< MIN_CUE_WINDOW).
+    if (rawEnd < MIN_CUE_WINDOW || rawStart >= duration) continue;
     let start = Math.max(0, prevEnd + 0.02, rawStart);
     start = Math.min(start, Math.max(0, duration - MIN_CUE_WINDOW));
     if (start <= prevEnd + 0.001 && shifted.length > 0) continue;
@@ -311,21 +312,36 @@ export function clampCuesToDuration(
   const cues = subtitles[clipId];
   if (!cues?.length) return subtitles;
   const limit = Math.max(0, duration);
+  if (limit < MIN_CUE_WINDOW) {
+    return { ...subtitles, [clipId]: [] };
+  }
   const next: SubtitleCue[] = [];
+  let prevEnd = -0.02;
   let changed = false;
   for (const cue of cues) {
     if (cue.start >= limit) {
       changed = true;
       continue;
     }
-    const start = Math.min(cue.start, Math.max(0, limit - MIN_CUE_WINDOW));
-    const end = Math.min(limit, Math.max(cue.end, start + MIN_CUE_WINDOW));
-    if (start === cue.start && end === cue.end) {
-      next.push(cue);
+    const minStart = next.length > 0 ? prevEnd + 0.02 : 0;
+    const desiredStart = Math.max(cue.start, minStart);
+    const start = Math.min(desiredStart, Math.max(0, limit - MIN_CUE_WINDOW));
+    if (next.length > 0 && start < minStart - 0.001) {
+      changed = true;
       continue;
     }
-    changed = true;
-    next.push({ ...cue, start, end });
+    const end = Math.min(limit, Math.max(cue.end, start + MIN_CUE_WINDOW));
+    if (end - start <= 0) {
+      changed = true;
+      continue;
+    }
+    if (start === cue.start && end === cue.end) {
+      next.push(cue);
+    } else {
+      changed = true;
+      next.push({ ...cue, start, end });
+    }
+    prevEnd = end;
   }
   if (!changed) return subtitles;
   return { ...subtitles, [clipId]: next };
@@ -344,7 +360,7 @@ export function rebaseInsertsForClip(
   const items = insertsMap[clipId];
   if (!items || items.length === 0) return insertsMap;
   const duration = Math.max(0, clipDuration);
-  if (duration < MIN_CUE_WINDOW) {
+  if (duration < MIN_INSERT_SECONDS) {
     return { ...insertsMap, [clipId]: [] };
   }
   const shifted: MediaInsert[] = [];
@@ -356,7 +372,7 @@ export function rebaseInsertsForClip(
     if (rawStart < 0 && item.kind === "video") {
       const clippedFront = -rawStart;
       sourceStart = Math.max(0, sourceStart + clippedFront);
-      if (item.sourceDuration !== null && sourceStart >= item.sourceDuration - MIN_CUE_WINDOW) {
+      if (item.sourceDuration !== null && sourceStart >= item.sourceDuration - MIN_INSERT_SECONDS) {
         continue;
       }
     }
@@ -366,7 +382,7 @@ export function rebaseInsertsForClip(
         ? start + Math.max(0, item.sourceDuration - sourceStart)
         : duration;
     const end = Math.min(duration, maxEndFromSource, rawEnd);
-    if (end - start < MIN_CUE_WINDOW) continue;
+    if (end - start < MIN_INSERT_SECONDS) continue;
     shifted.push({ ...item, start, end, sourceStart });
   }
   return { ...insertsMap, [clipId]: shifted };
@@ -384,12 +400,12 @@ export function clampInsertsToDuration(
   const next: MediaInsert[] = [];
   let changed = false;
   for (const item of items) {
-    if (item.start >= limit - MIN_CUE_WINDOW) {
+    if (item.start >= limit - MIN_INSERT_SECONDS) {
       changed = true;
       continue;
     }
     const end = Math.min(limit, item.end);
-    if (end - item.start < MIN_CUE_WINDOW) {
+    if (end - item.start < MIN_INSERT_SECONDS) {
       changed = true;
       continue;
     }
@@ -708,20 +724,46 @@ export const useProjectStore = create<ProjectState>()(
           if (!state.project) return {};
           // Re-base cues & inserts for existing clips whose start moved (trim commits
           // and the Step-2 buffer re-apply arrive through here wholesale).
-          let subtitles = state.project.subtitles;
-          let inserts = state.project.inserts;
+          const keepIds = new Set(clips.map((clip) => clip.id));
+          let subtitles: Record<string, SubtitleCue[]> = { ...state.project.subtitles };
+          let inserts = state.project.inserts ? { ...state.project.inserts } : undefined;
+          let renders = state.project.renders ? { ...state.project.renders } : undefined;
+          let view = state.project.view ? { ...state.project.view } : undefined;
           for (const prev of state.project.clips) {
             const next = clips.find((clip) => clip.id === prev.id);
+            if (!next) {
+              delete subtitles[prev.id];
+              if (inserts) delete inserts[prev.id];
+              if (renders) delete renders[prev.id];
+              if (view) delete view[prev.id];
+              continue;
+            }
             subtitles = rebaseCuesForMovedClip(subtitles, prev, next);
-            if (prev && next) {
-              inserts = rebaseInsertsForClip(
-                inserts,
-                prev.id,
-                prev.start - next.start,
-                next.end - next.start,
-              );
-              subtitles = clampCuesToDuration(subtitles, prev.id, next.end - next.start);
-              inserts = clampInsertsToDuration(inserts, prev.id, next.end - next.start);
+            inserts = rebaseInsertsForClip(
+              inserts,
+              prev.id,
+              prev.start - next.start,
+              next.end - next.start,
+            );
+            subtitles = clampCuesToDuration(subtitles, prev.id, next.end - next.start);
+            inserts = clampInsertsToDuration(inserts, prev.id, next.end - next.start);
+          }
+          for (const id of Object.keys(subtitles)) {
+            if (!keepIds.has(id)) delete subtitles[id];
+          }
+          if (inserts) {
+            for (const id of Object.keys(inserts)) {
+              if (!keepIds.has(id)) delete inserts[id];
+            }
+          }
+          if (renders) {
+            for (const id of Object.keys(renders)) {
+              if (!keepIds.has(id)) delete renders[id];
+            }
+          }
+          if (view) {
+            for (const id of Object.keys(view)) {
+              if (!keepIds.has(id)) delete view[id];
             }
           }
           const selectedClipId = state.project.selectedClipId;
@@ -730,6 +772,8 @@ export const useProjectStore = create<ProjectState>()(
               clips,
               subtitles,
               ...(inserts !== undefined ? { inserts } : {}),
+              ...(renders !== undefined ? { renders } : {}),
+              ...(view !== undefined ? { view } : {}),
               selectedClipId: clips.some((clip) => clip.id === selectedClipId)
                 ? selectedClipId
                 : (clips[0]?.id ?? null),
@@ -830,6 +874,16 @@ export const useProjectStore = create<ProjectState>()(
             inserts = { ...inserts };
             delete inserts[id];
           }
+          let renders = state.project.renders;
+          if (renders && Object.prototype.hasOwnProperty.call(renders, id)) {
+            renders = { ...renders };
+            delete renders[id];
+          }
+          let view = state.project.view;
+          if (view && Object.prototype.hasOwnProperty.call(view, id)) {
+            view = { ...view };
+            delete view[id];
+          }
           // A discarded clip is the strongest negative example a re-roll can
           // get, so it is kept (bounded) instead of vanishing without trace.
           const trashedClips = removed
@@ -840,6 +894,8 @@ export const useProjectStore = create<ProjectState>()(
               clips,
               subtitles,
               ...(inserts !== undefined ? { inserts } : {}),
+              ...(renders !== undefined ? { renders } : {}),
+              ...(view !== undefined ? { view } : {}),
               ...(trashedClips ? { trashedClips } : {}),
               selectedClipId:
                 state.project.selectedClipId === id
@@ -958,9 +1014,9 @@ export const useProjectStore = create<ProjectState>()(
         const { project, dirty } = get();
         if (!project) return false;
         if (isDesktopRuntime()) {
-          // The session folder is the only copy. The serialized writer persists
-          // the snapshot; `autosavedAt` follows once it is durable (see
-          // `startProjectAutosave`).
+          // Queue the snapshot and clear `dirty` so `"unchanged"` writes do not
+          // leave `dirty` stuck true forever; `queue.pending()` keeps the close
+          // guard active until disk settles, and `"failed"` restores `dirty: true`.
           projectStorage.enqueue(project);
           if (dirty) {
             set({
@@ -1000,12 +1056,14 @@ export const useProjectStore = create<ProjectState>()(
       },
 
       resumeRecent: async (projectId) => {
+        const switchSeq = ++sessionSwitchSeq;
         if (get().project && get().dirty) get().autosave();
         try {
           if (isDesktopRuntime()) {
             // The session folder is the source of truth, read after any queued
             // save of this session has landed.
             const disk = await projectStorage.loadWithStatus(projectId);
+            if (switchSeq !== sessionSwitchSeq) return false;
             if (disk) {
               get().openProject(disk.project, { transcriptStatus: disk.transcriptStatus });
               set({ autosavedAt: disk.project.updatedAt });
@@ -1015,7 +1073,7 @@ export const useProjectStore = create<ProjectState>()(
             // for the Playwright harness, which fakes the desktop runtime over
             // an empty filesystem). The next save writes it to the session folder.
             const legacy = readAutosave(projectId);
-            if (!legacy) return false;
+            if (!legacy || switchSeq !== sessionSwitchSeq) return false;
             get().openProject(legacy, {
               transcriptStatus: legacy.transcript ? "attached" : "none",
             });
@@ -1023,7 +1081,7 @@ export const useProjectStore = create<ProjectState>()(
             return true;
           }
           const local = readAutosave(projectId);
-          if (!local) return false;
+          if (!local || switchSeq !== sessionSwitchSeq) return false;
           get().openProject(local, {
             transcriptStatus: local.transcript ? "attached" : "none",
           });
@@ -1143,6 +1201,23 @@ export const useProjectStore = create<ProjectState>()(
                 : {}),
             };
           });
+        } else {
+          // A closed session must persist its rename too, otherwise it reverts
+          // on the next restart or open.
+          const stored = readAutosave(projectId);
+          if (stored && stored.name !== trimmed) {
+            const singleClipMatchesName =
+              isSubtitleOnlyProject(stored) &&
+              stored.clips.length === 1 &&
+              stored.clips[0].title === stored.name;
+            writeAutosave({
+              ...stored,
+              name: trimmed,
+              ...(singleClipMatchesName
+                ? { clips: [{ ...stored.clips[0], title: trimmed }] }
+                : {}),
+            });
+          }
         }
         // …and the sidebar list is updated immediately either way (the debounced
         // auto-save would otherwise leave the row stale for up to an interval).
@@ -1185,36 +1260,42 @@ export const useProjectStore = create<ProjectState>()(
   ),
 );
 
+let sessionSwitchSeq = 0;
+
 /**
- * Debounced `.tafseer` auto-save with a max-wait: a mutation stream restarts
- * the timer, but if the last successful save is older than the interval the
- * save fires immediately, so continuous typing or trim-dragging cannot postpone
- * the journal write indefinitely. The interval comes from Settings -> Storage
+ * Debounced `.tafseer` auto-save with a max-wait: only fires when `dirty` is
+ * true, waits ~800 ms after the last edit, and flushes once `interval` has
+ * elapsed since the previous save. The interval comes from Settings -> Storage
  * (0 disables auto-save).
  */
 export function startProjectAutosave(): () => void {
+  const TRAILING_DEBOUNCE_MS = 800;
   let timer: number | undefined;
   let lastProject = useProjectStore.getState().project;
+  let lastDirtyFlag = useProjectStore.getState().dirty;
   let lastInterval = useSettingsStore.getState().storage.autosaveIntervalMs;
 
   const schedule = () => {
     window.clearTimeout(timer);
+    const { project, dirty, autosavedAt } = useProjectStore.getState();
+    if (!project || !dirty) return;
     const interval = useSettingsStore.getState().storage.autosaveIntervalMs;
     if (!interval || interval <= 0) return;
-    // Reading `autosavedAt` from the store (instead of a closure) keeps the
-    // throttle honest even when another path called `autosave()` directly.
-    const savedAt = useProjectStore.getState().autosavedAt;
-    const sinceLast = savedAt ? Date.now() - savedAt : interval;
-    const wait = Math.max(0, interval - sinceLast);
+    const sinceLast = autosavedAt ? Date.now() - autosavedAt : interval;
+    const maxWait = Math.max(0, interval - sinceLast);
+    const wait = Math.min(TRAILING_DEBOUNCE_MS, maxWait);
     timer = window.setTimeout(() => {
-      useProjectStore.getState().autosave();
+      if (useProjectStore.getState().dirty) {
+        useProjectStore.getState().autosave();
+      }
     }, wait);
   };
 
   const unsubscribeProject = useProjectStore.subscribe((state) => {
-    if (state.project === lastProject) return;
+    if (state.project === lastProject && state.dirty === lastDirtyFlag) return;
     lastProject = state.project;
-    if (state.project) schedule();
+    lastDirtyFlag = state.dirty;
+    if (state.project && state.dirty) schedule();
     else window.clearTimeout(timer);
   });
 
@@ -1234,16 +1315,39 @@ export function startProjectAutosave(): () => void {
   });
 
   const flush = () => {
-    useProjectStore.getState().autosave();
+    if (useProjectStore.getState().dirty) {
+      useProjectStore.getState().autosave();
+    }
   };
   window.addEventListener("beforeunload", flush);
 
   const unsubscribeStorage = projectStorage.subscribe((event) => {
-    const current = useProjectStore.getState().project;
-    if (event.type === "saved" && current?.id === event.projectId) {
-      useProjectStore.setState({ autosavedAt: event.savedAt, lastAutosaveError: null });
-    } else if (event.type === "failed" && current?.id === event.projectId) {
-      useProjectStore.setState({ lastAutosaveError: `Could not save to disk: ${event.message}` });
+    const state = useProjectStore.getState();
+    const current = state.project;
+    if (event.type === "saved") {
+      const updatedRecents = upsertRecent(state.recentProjects, toRecentProject(event.project));
+      if (current?.id === event.projectId) {
+        const unchanged = current === event.project || current.updatedAt === event.project.updatedAt;
+        useProjectStore.setState({
+          autosavedAt: event.savedAt,
+          lastAutosaveError: null,
+          recentProjects: updatedRecents,
+          ...(unchanged ? { dirty: false } : {}),
+        });
+      } else {
+        useProjectStore.setState({ recentProjects: updatedRecents });
+      }
+    } else if (event.type === "failed") {
+      if (current?.id === event.projectId) {
+        useProjectStore.setState({
+          dirty: true,
+          lastAutosaveError: `Could not save to disk: ${event.message}`,
+        });
+      } else {
+        toast.error("Could not save background session update", {
+          description: event.message,
+        });
+      }
     }
   });
 

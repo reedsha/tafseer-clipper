@@ -40,13 +40,14 @@ export interface SessionWriteQueueOptions {
   onDropped?: (projectId: string) => void;
   onPendingChange?: (pending: number) => void;
   retryDelayMs?: number;
+  maxRetries?: number;
   now?: () => number;
 }
 
 export interface SessionWriteQueue {
   enqueue(project: ProjectData): void;
   /** Queue a change applied to the session's state when it is written. */
-  enqueueMerge(projectId: string, merge: SessionMerge): void;
+  enqueueMerge(projectId: string, merge: SessionMerge, onDropped?: () => void): void;
   /** Forget a session's queued work and wait for any write already running. */
   drop(projectId: string): Promise<void>;
   /** Resolves `true` once every queued snapshot and merge is durable, `false` on timeout. */
@@ -54,22 +55,29 @@ export interface SessionWriteQueue {
   pending(): number;
 }
 
+interface QueuedMerge {
+  apply: SessionMerge;
+  onDropped?: () => void;
+}
+
 /** The queued work for one session. */
 interface SessionWork {
   /** The newest snapshot; an older queued snapshot is dropped. */
   snapshot: ProjectData | null;
-  /** Merges to apply, in the order they were queued. */
-  merges: SessionMerge[];
+  /** Merges to apply, in the order they were queued, paired with their fallback callbacks. */
+  merges: QueuedMerge[];
 }
 
 export function createSessionWriteQueue(options: SessionWriteQueueOptions): SessionWriteQueue {
   const latest = new Map<string, SessionWork>();
-  /** Sessions whose last write failed; retried after the cooldown. */
+  /** Sessions whose last write failed; retried after exponential cooldown. */
   const retryAt = new Map<string, number>();
+  const retryAttempts = new Map<string, number>();
   const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const idleWaiters: Array<() => void> = [];
   const stoppedWaiters: Array<() => void> = [];
   const retryDelayMs = options.retryDelayMs ?? 3000;
+  const maxRetries = options.maxRetries ?? 5;
   const now = options.now ?? Date.now;
   let inFlight: string | null = null;
   let running = false;
@@ -104,18 +112,27 @@ export function createSessionWriteQueue(options: SessionWriteQueueOptions): Sess
     if (timer !== undefined) clearTimeout(timer);
     retryTimers.delete(projectId);
     retryAt.delete(projectId);
+    retryAttempts.delete(projectId);
   }
 
-  function scheduleRetry(projectId: string): void {
+  function scheduleRetry(projectId: string): boolean {
+    const attempt = (retryAttempts.get(projectId) ?? 0) + 1;
+    if (attempt > maxRetries) {
+      clearRetry(projectId);
+      return false;
+    }
+    retryAttempts.set(projectId, attempt);
+    const delay = retryDelayMs * 2 ** (attempt - 1);
     const timer = retryTimers.get(projectId);
     if (timer !== undefined) clearTimeout(timer);
-    retryAt.set(projectId, now() + retryDelayMs);
+    retryAt.set(projectId, now() + delay);
     const handle = setTimeout(() => {
       retryTimers.delete(projectId);
       retryAt.delete(projectId);
       kick();
-    }, retryDelayMs);
+    }, delay);
     retryTimers.set(projectId, handle);
+    return true;
   }
 
   async function drain(): Promise<void> {
@@ -151,16 +168,18 @@ export function createSessionWriteQueue(options: SessionWriteQueueOptions): Sess
             (mergeCount > 0 && options.load ? await options.load(projectId) : null);
           if (!base) {
             // Nothing to merge into: the session does not exist. Drop only the
-            // attempted merges; preserve any snapshot or merge queued while loading.
-            if (mergeCount > 0) options.onDropped?.(projectId);
-            work.merges.splice(0, mergeCount);
+            // attempted merges and invoke each merge's paired fallback callback.
+            const dropped = work.merges.splice(0, mergeCount);
             if (!work.snapshot && work.merges.length === 0) {
               latest.delete(projectId);
             }
+            if (dropped.length > 0) {
+              options.onDropped?.(projectId);
+              for (const entry of dropped) entry.onDropped?.();
+            }
           } else {
-            const merged = work.merges
-              .slice(0, mergeCount)
-              .reduce((current, merge) => merge(current), base);
+            const batch = work.merges.slice(0, mergeCount);
+            const merged = batch.reduce((current, entry) => entry.apply(current), base);
             // New work may have arrived while the base was being read. Recompute
             // instead of writing a state that would drop it.
             const changed =
@@ -179,7 +198,17 @@ export function createSessionWriteQueue(options: SessionWriteQueueOptions): Sess
           }
         } catch (error) {
           options.onFailed?.(projectId, error);
-          if (latest.has(projectId)) scheduleRetry(projectId);
+          if (latest.has(projectId)) {
+            const retrying = scheduleRetry(projectId);
+            if (!retrying) {
+              // Give up after maxRetries so a permanently broken path cannot loop forever.
+              const abandoned = latest.get(projectId);
+              latest.delete(projectId);
+              if (abandoned) {
+                for (const entry of abandoned.merges) entry.onDropped?.();
+              }
+            }
+          }
         } finally {
           inFlight = null;
         }
@@ -211,10 +240,10 @@ export function createSessionWriteQueue(options: SessionWriteQueueOptions): Sess
       kick();
     },
 
-    enqueueMerge(projectId, merge) {
+    enqueueMerge(projectId, merge, onDropped) {
       clearRetry(projectId);
       const work = workFor(projectId);
-      work.merges.push(merge);
+      work.merges.push({ apply: merge, onDropped });
       notify();
       kick();
     },
