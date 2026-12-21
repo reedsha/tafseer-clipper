@@ -21,9 +21,13 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach assets to (e.g. v1.2.4)"
+        required: true
+        type: string
 
-permissions:
-  contents: write
+permissions: {}
 
 # Never let two release builds race on the same draft release.
 concurrency:
@@ -86,7 +90,7 @@ jobs:
       - name: Build frozen sidecar (onedir)
         shell: pwsh
         run: |
-          python -m pip install --disable-pip-version-check -r backend/requirements.txt pyinstaller
+          python -m pip install --disable-pip-version-check -r backend/requirements.txt pyinstaller==6.13.0
           python -m PyInstaller --noconfirm --clean --distpath build/sidecar backend/build_sidecar.spec
           if (-not (Test-Path "build\sidecar\backend\backend.exe")) {
             throw "PyInstaller did not produce build\sidecar\backend\backend.exe"
@@ -108,6 +112,44 @@ jobs:
           Copy-Item "$env:FFMPEG_DIR\ffmpeg.exe" "src-tauri\binaries\ffmpeg-$triple.exe" -Force
           Copy-Item "$env:FFMPEG_DIR\ffprobe.exe" "src-tauri\binaries\ffprobe-$triple.exe" -Force
 
+      - name: Smoke-test frozen sidecar
+        shell: pwsh
+        env:
+          TAFSEER_FFMPEG: ${{ steps.ffmpeg.outputs.ffmpeg-dir }}\ffmpeg.exe
+          TAFSEER_FFPROBE: ${{ steps.ffmpeg.outputs.ffmpeg-dir }}\ffprobe.exe
+          PYTHONIOENCODING: "utf-8"
+        run: python backend/smoke_frozen.py
+
+      - name: Prepare signing configuration
+        id: signing
+        shell: pwsh
+        env:
+          REQUIRE_CODE_SIGNING: ${{ secrets.REQUIRE_CODE_SIGNING || '1' }}
+          AZURE_TRUSTED_SIGNING_METADATA: ${{ secrets.AZURE_TRUSTED_SIGNING_METADATA }}
+          AZURE_TRUSTED_SIGNING_DLIB: ${{ secrets.AZURE_TRUSTED_SIGNING_DLIB }}
+          WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+          WINDOWS_CERT_THUMBPRINT: ${{ secrets.WINDOWS_CERT_THUMBPRINT }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:WINDOWS_CERT_PFX -and -not (Test-Path -LiteralPath $env:WINDOWS_CERT_PFX)) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "code-signing.pfx"
+            $bytes = [Convert]::FromBase64String($env:WINDOWS_CERT_PFX.Trim())
+            [System.IO.File]::WriteAllBytes($pfxPath, $bytes)
+            "pfx_path=$pfxPath" >> $env:GITHUB_OUTPUT
+          }
+          $requireSigning = ($env:REQUIRE_CODE_SIGNING -eq "1") -or ($env:REQUIRE_CODE_SIGNING -eq "true")
+          $hasCreds = ($env:AZURE_TRUSTED_SIGNING_METADATA -and $env:AZURE_TRUSTED_SIGNING_DLIB) -or $env:WINDOWS_CERT_PFX -or $env:WINDOWS_CERT_THUMBPRINT
+          if (-not $requireSigning -and -not $hasCreds) {
+            New-Item -ItemType Directory -Force build | Out-Null
+            $unsignedConfig = Join-Path $env:GITHUB_WORKSPACE "build\tauri.unsigned.json"
+            [System.IO.File]::WriteAllText(
+              $unsignedConfig,
+              '{ "bundle": { "windows": { "signCommand": null } } }',
+              [System.Text.UTF8Encoding]::new($false)
+            )
+            "extra_args=--config $unsignedConfig" >> $env:GITHUB_OUTPUT
+          }
+
       - name: Build, sign and publish
         id: tauri
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # action-v1.0.0
@@ -121,30 +163,55 @@ jobs:
           REQUIRE_CODE_SIGNING: ${{ secrets.REQUIRE_CODE_SIGNING || '1' }}
           AZURE_TRUSTED_SIGNING_METADATA: ${{ secrets.AZURE_TRUSTED_SIGNING_METADATA }}
           AZURE_TRUSTED_SIGNING_DLIB: ${{ secrets.AZURE_TRUSTED_SIGNING_DLIB }}
-          WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+          WINDOWS_CERT_PFX: ${{ steps.signing.outputs.pfx_path || secrets.WINDOWS_CERT_PFX }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
           WINDOWS_CERT_THUMBPRINT: ${{ secrets.WINDOWS_CERT_THUMBPRINT }}
           SIGNTOOL_PATH: ${{ secrets.SIGNTOOL_PATH }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "Tafseer Clipper ${{ github.ref_name }}"
+          tagName: ${{ inputs.tag || github.ref_name }}
+          releaseName: "Tafseer Clipper ${{ inputs.tag || github.ref_name }}"
           releaseBody: "See the release notes for details."
           releaseDraft: true
           prerelease: false
-          args: --bundles nsis
+          args: --bundles nsis ${{ steps.signing.outputs.extra_args }}
+
+      - name: Clean up temporary signing certificate
+        if: always()
+        shell: pwsh
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "code-signing.pfx"
+          if (Test-Path -LiteralPath $pfxPath) {
+            Remove-Item -LiteralPath $pfxPath -Force
+          }
+
+      - name: Build GPU acceleration pack
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts/build-accel-pack.ps1 -OutDir dist/accel -Python python
+
+      - name: Locate NSIS bundle directory
+        id: bundle-path
+        shell: pwsh
+        run: |
+          $bundle = "src-tauri/target/release/bundle/nsis"
+          if (-not (Test-Path $bundle)) { $bundle = ".cargo-target/release/bundle/nsis" }
+          "bundle_dir=$bundle" >> $env:GITHUB_OUTPUT
 
       - name: Generate SHA256SUMS.txt
         shell: pwsh
+        env:
+          BUNDLE_DIR: ${{ steps.bundle-path.outputs.bundle_dir }}
         run: |
           # Checksums for every downloadable artifact of this release, published
           # next to the files so a user can verify what they downloaded.
-          $bundle = "src-tauri\target\release\bundle\nsis"
-          if (-not (Test-Path $bundle)) { $bundle = ".cargo-target\release\bundle\nsis" }
-          $files = @(Get-ChildItem $bundle -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in ".exe", ".sig" })
-          $files = $files | Where-Object { $_ }
+          $files = @(Get-ChildItem $env:BUNDLE_DIR -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in ".exe", ".sig" })
+          if (Test-Path "dist\accel\accel-manifest.json") {
+            $files += @(Get-Item "dist\accel\accel-manifest.json")
+          }
+          $files += @(Get-ChildItem "dist\accel\files" -File -Filter "*.dll" -ErrorAction SilentlyContinue)
+          $files = $files | Where-Object { $_ } | Sort-Object Name
           if ($files.Count -eq 0) { throw "No release artifacts found to checksum." }
           $lines = $files | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name }
-          $lines | Set-Content "SHA256SUMS.txt" -Encoding utf8
+          [System.IO.File]::WriteAllLines("SHA256SUMS.txt", $lines, [System.Text.UTF8Encoding]::new($false))
           Get-Content "SHA256SUMS.txt"
 
       - name: Upload SHA256SUMS.txt to the release
@@ -159,22 +226,13 @@ jobs:
             --header "Content-Type: application/octet-stream" --input SHA256SUMS.txt
           if ($LASTEXITCODE -ne 0) { throw "Failed to upload SHA256SUMS.txt" }
 
-      - name: Locate NSIS bundle directory
-        id: bundle-path
-        shell: pwsh
-        run: |
-          $bundle = "src-tauri/target/release/bundle/nsis"
-          if (-not (Test-Path $bundle)) { $bundle = ".cargo-target/release/bundle/nsis" }
-          "bundle_dir=$bundle" >> $env:GITHUB_OUTPUT
-
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: "${{ steps.bundle-path.outputs.bundle_dir }}/*.exe"
-
-      - name: Build GPU acceleration pack
-        shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File scripts/build-accel-pack.ps1 -OutDir dist/accel -Python python
+          subject-path: |
+            ${{ steps.bundle-path.outputs.bundle_dir }}/*.exe
+            dist/accel/accel-manifest.json
+            dist/accel/files/*.dll
 
       - name: Upload GPU acceleration pack to the release
         shell: pwsh
@@ -207,5 +265,5 @@ jobs:
           # Release Please creates the release with the tag as its title; give it
           # the product name. The changelog body is left untouched.
           gh api --method PATCH "repos/${{ github.repository }}/releases/$env:RELEASE_ID" `
-            -f "name=Tafseer Clipper ${{ github.ref_name }}"
+            -f "name=Tafseer Clipper ${{ inputs.tag || github.ref_name }}"
           if ($LASTEXITCODE -ne 0) { Write-Warning "Could not rename the release; continuing." }

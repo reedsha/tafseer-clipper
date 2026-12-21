@@ -32,18 +32,20 @@ Frozen path handling lives in ``backend/config.py`` (``RESOURCE_DIR`` vs
 import os
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_all, collect_submodules
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
 
 BACKEND_DIR = Path(SPECPATH)  # noqa: F821 - injected by PyInstaller
 
 
 def _collect(package: str) -> tuple[list, list, list]:
-    """Collect datas/binaries/hiddenimports, tolerating a missing optional dep."""
+    """Collect datas/binaries/hiddenimports; fail hard if a required dep is missing."""
     try:
         datas, binaries, hiddenimports = collect_all(package)
         return list(datas), list(binaries), list(hiddenimports)
-    except Exception:
-        return [], [], []
+    except Exception as exc:
+        raise SystemExit(
+            f"[spec] Required package '{package}' could not be collected: {exc}"
+        ) from exc
 
 
 datas: list = []
@@ -55,13 +57,22 @@ _quran_corpus = BACKEND_DIR / "data" / "quran.json"
 if _quran_corpus.is_file():
     datas.append((str(_quran_corpus), "data"))
 else:
-    print(f"[spec] WARNING: Qur'an corpus missing at {_quran_corpus}")
+    raise SystemExit(f"[spec] Required Qur'an corpus missing at {_quran_corpus}")
 
 _subtitle_contract = BACKEND_DIR / "data" / "subtitle_contract.json"
 if _subtitle_contract.is_file():
     datas.append((str(_subtitle_contract), "data"))
 else:
-    print(f"[spec] WARNING: Subtitle contract missing at {_subtitle_contract}")
+    raise SystemExit(f"[spec] Required subtitle contract missing at {_subtitle_contract}")
+
+# --- TLS CA roots for HTTPS calls from frozen backend.exe -------------------- #
+try:
+    _certifi_datas = list(collect_data_files("certifi"))
+except Exception as exc:
+    raise SystemExit(f"[spec] Required package 'certifi' could not be collected: {exc}") from exc
+if not _certifi_datas:
+    raise SystemExit("[spec] 'certifi' returned no CA bundle files.")
+datas += _certifi_datas
 
 # --- AI stack -------------------------------------------------------------- #
 for _package in ("faster_whisper", "ctranslate2", "av", "onnxruntime"):
@@ -81,6 +92,7 @@ hiddenimports += [
     "uvicorn.protocols.http",
     "uvicorn.protocols.http.auto",
     "uvicorn.protocols.http.h11_impl",
+    "uvicorn.protocols.http.httptools_impl",
     "uvicorn.lifespan",
     "uvicorn.lifespan.on",
     "uvicorn.lifespan.off",
@@ -94,8 +106,10 @@ hiddenimports += [
 # ``fontTools.ttLib.tables``.
 try:
     hiddenimports += list(collect_submodules("fontTools.ttLib.tables"))
-except Exception:
-    pass
+except Exception as exc:
+    raise SystemExit(
+        f"[spec] Required submodules 'fontTools.ttLib.tables' could not be collected: {exc}"
+    ) from exc
 
 # Keep the executable lean: none of these are needed by the sidecar (torch is
 # only an optional VRAM-cleanup helper in services/transcriber.py and is

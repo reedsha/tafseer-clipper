@@ -71,7 +71,7 @@ COLD_START_BUDGET = 60.0
 
 RESULTS: list[tuple[str, bool, str]] = []
 
-#: Exact /health contract (``main.HealthResponse``) - release must not change it.
+#: Required /health contract fields (``main.HealthResponse``) - additive fields allowed.
 HEALTH_KEYS = {
     "status",
     "version",
@@ -86,6 +86,8 @@ HEALTH_KEYS = {
     "disk_cache_bytes",
     "whisper",
     "acceleration",
+    "providers",
+    "hardware",
 }
 WHISPER_KEYS = {"model", "loaded", "device", "compute_type"}
 #: Additive GPU/CPU state block; ``reason`` explains a CPU fallback.
@@ -97,6 +99,8 @@ ACCELERATION_KEYS = {
     "cuda_runtime",
     "pack_installed",
     "reason",
+    "encoding_reason",
+    "encoding_detail",
 }
 ACCELERATION_REASONS = {None, "no-nvidia-gpu", "cuda-runtime-missing", "cuda-runtime-unusable"}
 
@@ -141,6 +145,12 @@ def resolve_exe(raw: str | None) -> Path:
 
 
 def resolve_ffmpeg() -> tuple[Path, Path]:
+    env_ffmpeg = os.environ.get("TAFSEER_FFMPEG")
+    env_ffprobe = os.environ.get("TAFSEER_FFPROBE")
+    if env_ffmpeg and env_ffprobe:
+        ffmpeg_path, ffprobe_path = Path(env_ffmpeg), Path(env_ffprobe)
+        if ffmpeg_path.is_file() and ffprobe_path.is_file():
+            return ffmpeg_path, ffprobe_path
     hint = (
         Path(os.environ.get("LOCALAPPDATA", ""))
         / "tafseer-clipper-tools"
@@ -570,10 +580,50 @@ def check_error_contracts(
     )
 
 
-def check_missing_ffmpeg(exe: Path) -> None:
+def ensure_source_video(ffmpeg: Path, temp_root: Path) -> Path:
+    """Use backend/.e2e/source_16x9.mp4 when present, else synthesize one via FFmpeg."""
+    if SOURCE_VIDEO.is_file():
+        return SOURCE_VIDEO
+    generated = temp_root / "source_16x9.mp4"
+    completed = subprocess.run(
+        [
+            str(ffmpeg),
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=25:duration=5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=5",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(generated),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if completed.returncode != 0 or not generated.is_file():
+        raise SystemExit(f"FATAL: could not synthesize smoke source video: {completed.stderr[-500:]}")
+    info(f"synthesized smoke source video: {generated}")
+    return generated
+
+
+def check_missing_ffmpeg(exe: Path, source: Path) -> None:
     """Second cold start without ffmpeg: the frozen 503 contract must hold."""
     port = free_port()
     env = os.environ.copy()
+    env.pop("TAFSEER_AUTH_TOKEN", None)
     env.update(
         {
             "TAFSEER_PORT": str(port),
@@ -600,7 +650,7 @@ def check_missing_ffmpeg(exe: Path) -> None:
                 "/render-batch",
                 json={
                     "clips": [{"start": 0.0, "end": 2.0}],
-                    "source_path": str(SOURCE_VIDEO),
+                    "source_path": str(source),
                 },
             )
             check(
@@ -609,7 +659,7 @@ def check_missing_ffmpeg(exe: Path) -> None:
                 f"{render.status_code} {render.text[:100]}",
             )
             extract = client.post(
-                "/extract-and-transcribe", json={"file_path": str(SOURCE_VIDEO)}
+                "/extract-and-transcribe", json={"file_path": str(source)}
             )
             check(
                 "POST /extract-and-transcribe without ffmpeg -> 503",
@@ -631,6 +681,7 @@ def check_log_fallback(exe: Path, temp_root: Path) -> None:
         "TAFSEER_FONTS_DIR",
         "TAFSEER_WORK_DIR",
         "TAFSEER_LOG_DIR",
+        "TAFSEER_AUTH_TOKEN",
     ):
         env.pop(override, None)
     env.update(
@@ -690,10 +741,9 @@ def main(argv: list[str] | None = None) -> int:
     info(f"ffprobe : {ffprobe}")
     info(f"font    : {font}")
     info(f"user data root: {root}")
-    if not SOURCE_VIDEO.is_file():
-        raise SystemExit(f"FATAL: fixture missing: {SOURCE_VIDEO}")
 
     temp_root = Path(tempfile.mkdtemp(prefix="tafseer-frozen-smoke-"))
+    source_video = ensure_source_video(ffmpeg, temp_root)
     renders = temp_root / "renders"
     renders.mkdir(parents=True, exist_ok=True)
     imported_font: Path | None = None
@@ -711,6 +761,7 @@ def main(argv: list[str] | None = None) -> int:
             "TAFSEER_FONTS_DIR",
             "TAFSEER_WORK_DIR",
             "TAFSEER_LOG_DIR",
+            "TAFSEER_AUTH_TOKEN",
         ):
             env.pop(override, None)
         env.update(
@@ -747,13 +798,29 @@ def main(argv: list[str] | None = None) -> int:
             )
             check_frozen_dirs(health, root)
             check(
-                "GET /health: response shape unchanged (13 fields + whisper/acceleration blocks)",
-                set(health) == HEALTH_KEYS
+                "GET /health: response shape includes required fields + additive blocks",
+                HEALTH_KEYS <= set(health)
                 and isinstance(health.get("whisper"), dict)
-                and set(health["whisper"]) == WHISPER_KEYS
+                and WHISPER_KEYS <= set(health["whisper"])
                 and isinstance(health.get("acceleration"), dict)
-                and set(health["acceleration"]) == ACCELERATION_KEYS,
+                and ACCELERATION_KEYS <= set(health["acceleration"]),
                 f"keys={sorted(set(health))}",
+            )
+            providers = health.get("providers") or {}
+            hardware = health.get("hardware") or {}
+            ollama = providers.get("ollama") if isinstance(providers, dict) else None
+            whisper_local = providers.get("whisper_local") if isinstance(providers, dict) else None
+            check(
+                "GET /health: providers and hardware blocks valid",
+                isinstance(providers, dict)
+                and isinstance(ollama, dict)
+                and isinstance(ollama.get("detected"), bool)
+                and isinstance(ollama.get("models"), list)
+                and isinstance(whisper_local, dict)
+                and isinstance(whisper_local.get("models"), list)
+                and isinstance(hardware, dict)
+                and hardware.get("tier") in {"high", "medium", "low"},
+                f"providers={providers} hardware={hardware}",
             )
             acceleration = health.get("acceleration") or {}
             check(
@@ -768,6 +835,14 @@ def main(argv: list[str] | None = None) -> int:
                 and isinstance(acceleration.get("cuda_runtime"), bool)
                 and isinstance(acceleration.get("pack_installed"), bool)
                 and acceleration.get("reason") in ACCELERATION_REASONS
+                and (
+                    acceleration.get("encoding_reason") is None
+                    or isinstance(acceleration.get("encoding_reason"), str)
+                )
+                and (
+                    acceleration.get("encoding_detail") is None
+                    or isinstance(acceleration.get("encoding_detail"), str)
+                )
                 # gpu <-> no reason, cpu <-> a machine-readable reason.
                 and (
                     (
@@ -795,8 +870,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"acceleration={acceleration}",
             )
             imported_font = check_fonts_import(client, font, root, temp_root)
-            job_id = check_render_batch(client, SOURCE_VIDEO, renders, work_dir, ffprobe)
-            check_error_contracts(client, SOURCE_VIDEO, temp_root / "nope.mp4")
+            job_id = check_render_batch(client, source_video, renders, work_dir, ffprobe)
+            check_error_contracts(client, source_video, temp_root / "nope.mp4")
 
         # The SSE start event carries the job id; remember its work folder so the
         # smoke test removes exactly the job folder it created.
@@ -855,7 +930,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         # -- 503 contract needs a second cold start ------------------------- #
-        check_missing_ffmpeg(exe)
+        check_missing_ffmpeg(exe, source_video)
         # -- unwritable log dir needs a third cold start -------------------- #
         check_log_fallback(exe, temp_root)
     finally:

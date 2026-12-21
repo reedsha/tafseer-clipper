@@ -641,4 +641,9 @@ flagged the user's screenshot transliteration lines as one Qur'anic span in a te
 Re-transcribe the lecture on Step 1 (it resets the derived subtitle tracks) and review the Arabic
 passages in Step 3.
 
+### Post-audit addendum (2026-12)
+
+- Settings and per-stage configuration moved from the retired `SettingsDrawer` to full-page screens (`src/components/config/SettingsScreen.tsx` and `src/components/config/StageConfig.tsx`) with live draft isolation in the Style Preset Editor dialog.
+- The 6-wave E2E audit remediation pass hardened backend core services, subtitle/FFmpeg WYSIWYG parity, Tauri shell security and sidecar auth tokens, frontend persistence/SSE routing, Steps 1–4 performance/accessibility/i18n, and CI/CD packaging hygiene (all within `AGENTS.md`'s 7-endpoint and 3-layer UI contract).
+
 

@@ -7,8 +7,8 @@
 #   * Locally: no certificate configured -> warn and leave the installer
 #     unsigned (Windows SmartScreen will warn users; never publish such a file).
 #   * CI/release: set REQUIRE_CODE_SIGNING=1 together with one of
-#       - AZURE_TRUSTED_SIGNING_ENDPOINT + AZURE_TRUSTED_SIGNING_ACCOUNT +
-#         AZURE_TRUSTED_SIGNING_PROFILE  (Azure Trusted Signing, recommended), or
+#       - AZURE_TRUSTED_SIGNING_METADATA + AZURE_TRUSTED_SIGNING_DLIB
+#         (Azure Trusted Signing, recommended), or
 #       - WINDOWS_CERT_PFX + WINDOWS_CERT_PASSWORD   (PFX file), or
 #       - SIGNTOOL_PATH + WINDOWS_CERT_THUMBPRINT    (certificate in the store).
 #     A missing/incomplete configuration then fails the build instead of
@@ -70,9 +70,24 @@ function Invoke-AzureTrustedSigning([string]$Path) {
 function Invoke-PfxSigning([string]$Path) {
     $signTool = Find-SignTool
     if (-not $signTool) { throw "signtool.exe not found (install the Windows 10/11 SDK or set SIGNTOOL_PATH)." }
-    & $signTool sign /v /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 `
-        /f "$env:WINDOWS_CERT_PFX" /p "$env:WINDOWS_CERT_PASSWORD" $Path
-    if ($LASTEXITCODE -ne 0) { throw "PFX code signing failed with exit code $LASTEXITCODE." }
+    $pfxPath = $env:WINDOWS_CERT_PFX
+    $tempPfx = $null
+    try {
+        if (-not (Test-Path -LiteralPath $pfxPath)) {
+            $tempPfx = Join-Path ([System.IO.Path]::GetTempPath()) ("tafseer-sign-" + [Guid]::NewGuid().ToString("N") + ".pfx")
+            $bytes = [Convert]::FromBase64String($pfxPath.Trim())
+            [System.IO.File]::WriteAllBytes($tempPfx, $bytes)
+            $pfxPath = $tempPfx
+        }
+        & $signTool sign /v /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 `
+            /f "$pfxPath" /p "$env:WINDOWS_CERT_PASSWORD" $Path
+        if ($LASTEXITCODE -ne 0) { throw "PFX code signing failed with exit code $LASTEXITCODE." }
+    }
+    finally {
+        if ($tempPfx -and (Test-Path -LiteralPath $tempPfx)) {
+            Remove-Item -LiteralPath $tempPfx -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Invoke-StoreSigning([string]$Path) {
