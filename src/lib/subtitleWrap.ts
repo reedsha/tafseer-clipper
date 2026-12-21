@@ -38,8 +38,14 @@ function getThaiSegmenter(): WordSegmenter | null {
  * verbatim preserves the original spacing (and never inserts spaces between
  * Thai words). The space-split fallback joins with a single space.
  */
+const THAI_COMBINING_RE = /[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]/g;
+
+function thaiVisualLength(text: string): number {
+  return text.replace(THAI_COMBINING_RE, "").length;
+}
+
 function splitLine(line: string, maxChars: number): string[] {
-  if (line.length <= maxChars) return line ? [line] : [];
+  if (thaiVisualLength(line) <= maxChars) return line ? [line] : [];
   const segmenter = getThaiSegmenter();
   const chunks = segmenter
     ? [...segmenter.segment(line)].map((part) => part.segment)
@@ -52,7 +58,7 @@ function splitLine(line: string, maxChars: number): string[] {
       current = chunk;
       continue;
     }
-    if (current.length + glue.length + chunk.length <= maxChars) {
+    if (thaiVisualLength(current) + glue.length + thaiVisualLength(chunk) <= maxChars) {
       current += `${glue}${chunk}`;
     } else {
       out.push(current.trim());

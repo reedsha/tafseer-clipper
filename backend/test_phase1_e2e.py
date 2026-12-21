@@ -182,6 +182,17 @@ def pick_font(names: list[str]) -> Path | None:
         candidate = SYSTEM_FONTS / name
         if candidate.is_file():
             return candidate
+    if not SYSTEM_FONTS.is_dir():
+        for fallback in (
+            "/usr/share/fonts/opentype/tlwg/Loma.otf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSerif.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/opentype/unifont/unifont.otf",
+        ):
+            candidate = Path(fallback)
+            if candidate.is_file():
+                return candidate
     return None
 
 
@@ -1405,7 +1416,7 @@ def run_http_checks(
                     app=sidecar_main.app, raise_app_exceptions=False
                 )
                 async with httpx.AsyncClient(
-                    transport=transport, base_url="http://sidecar"
+                    transport=transport, base_url="http://testserver"
                 ) as async_client:
                     return await async_client.post(
                         "/discover-clips", json={"transcript_id": "b4" * 16}
@@ -1577,7 +1588,7 @@ def run_http_checks(
                     app=sidecar_main.app, raise_app_exceptions=False
                 )
                 async with httpx.AsyncClient(
-                    transport=transport, base_url="http://sidecar"
+                    transport=transport, base_url="http://testserver"
                 ) as async_client:
                     return await async_client.post(
                         "/extract-and-transcribe",
@@ -1622,7 +1633,7 @@ def run_http_checks(
                     app=sidecar_main.app, raise_app_exceptions=False
                 )
                 async with httpx.AsyncClient(
-                    transport=transport, base_url="http://sidecar"
+                    transport=transport, base_url="http://testserver"
                 ) as async_client:
                     return await async_client.post(
                         "/discover-clips",
@@ -1753,7 +1764,9 @@ def run_unit_checks(source: Path, fonts_dir: Path) -> None:
         "renderer.build_filtergraph: split/blur/overlay/ass+fontsdir",
         "setpts=PTS-STARTPTS" in graph
         and "split=2[main][bg]" in graph
-        and "boxblur=20:5" in graph
+        and "scale=270:480" in graph
+        and "boxblur=5:3" in graph
+        and "scale=1080:1920:flags=bilinear" in graph
         and "overlay=(W-w)/2:(H-h)/2" in graph
         and "ass=filename=" in graph
         and "fontsdir=" in graph
@@ -1807,8 +1820,9 @@ def run_unit_checks(source: Path, fonts_dir: Path) -> None:
         and "enable='between(t,0.500,2.500)'" in ins_graph
         and "enable='between(t,3.000,5.000)'" in ins_graph
         and "fade=t=in:st=0.500" in ins_graph
+        and "loop=loop=-1:size=1:start=0" in ins_graph
+        and "eof_action=repeat" in ins_graph
         and ins_graph.index("overlay=") < ins_graph.index("ass=filename=")
-        and "-loop" in ins_args
         and "1.250" in ins_args,
         ins_graph[-90:],
     )
@@ -3047,7 +3061,7 @@ def run_unit_checks(source: Path, fonts_dir: Path) -> None:
                 app=sidecar_main.app, raise_app_exceptions=False
             )
             async with httpx.AsyncClient(
-                transport=transport, base_url="http://sidecar"
+                transport=transport, base_url="http://testserver"
             ) as async_client:
                 return await async_client.post(
                     "/extract-and-transcribe",
@@ -4173,7 +4187,7 @@ def run_decision_checks(work: Path, source: Path) -> None:
             app=sidecar_main.app, raise_app_exceptions=False
         )
         async with httpx.AsyncClient(
-            transport=transport, base_url="http://sidecar"
+            transport=transport, base_url="http://testserver"
         ) as async_client:
             return await async_client.post("/verify-arabic", json=payload)
 
@@ -4762,7 +4776,7 @@ def run_decision_checks(work: Path, source: Path) -> None:
     ).split(",")
     check(
         "subtitle_gen: loads subtitle_contract.json and writes BorderStyle=3 alpha in OutlineColour",
-        def_ar.margin_v == 252
+        def_ar.margin_v == 268
         and def_th.margin_v == 150
         and thai_nobox_style.border_style == 1
         and thai_box_style.border_style == 3
@@ -5090,6 +5104,228 @@ def run_decision_checks(work: Path, source: Path) -> None:
             == [("หนึ่ง", 0.1, 0.5), ("สอง", 1.2, 1.8)],
             str(loaded_rec),
         )
+
+        # Wave 1 regressions: decision parsing, model classification, guardrail normalization,
+        # overlap short-particle guard, and JobCancelled propagation in recover_arabic.
+        missing_q_err = False
+        try:
+            decision._parse_decisions_answers(
+                {"answers": [{"name": "q2", "type": "predicate", "probability": 0.9}]},
+                {
+                    "q1": decision.Question(type="noul", instructions="First?"),
+                    "q2": decision.Question(type="noul", instructions="Second?"),
+                },
+            )
+        except decision.DecisionError:
+            missing_q_err = True
+        check(
+            "decision: missing named answer raises DecisionError instead of stealing sibling",
+            missing_q_err,
+        )
+
+        bool_rejected = False
+        try:
+            decision._as_number(True, field_name="probability")
+        except decision.DecisionError:
+            bool_rejected = True
+        check("decision: _as_number rejects bool values", bool_rejected)
+
+        mm_detail = sidecar_main._classify_model_entry(
+            "gemini-audio",
+            {
+                "id": "gemini-audio",
+                "architecture": {"input_modalities": ["text", "audio"], "output_modalities": ["text"]},
+            },
+            True,
+        )
+        speech_detail = sidecar_main._classify_model_entry(
+            "whisper-lower",
+            {
+                "id": "whisper-lower",
+                "architecture": {"input_modalities": ["audio"], "output_modalities": ["text"]},
+            },
+            True,
+        )
+        check(
+            "main: _classify_model_entry handles lowercase modalities and multimodal chat",
+            mm_detail.kind == "text" and speech_detail.kind == "speech",
+            f"mm={mm_detail} speech={speech_detail}",
+        )
+
+        check(
+            "quran: normalized non-Quranic guardrail catches vowelled Hadith formula",
+            bool(
+                quran._get_non_quranic_markers().search(
+                    quran.normalize_orthographic("قَالَ رَسُولُ اللَّهِ صَلَّى اللَّهُ عَلَيْهِ وَسَلَّمَ")
+                )
+            ),
+        )
+
+        kept_segs = transcriber._merge_overlap_segments(
+            [transcriber.Segment(id=0, start=0.0, end=2.0, text="ก็", language="th")],
+            [transcriber.Segment(id=1, start=1.2, end=3.0, text="ประโยคใหม่ก็สำคัญ", language="th")],
+        )
+        check(
+            "transcriber: overlap merge keeps sentence containing short Thai particle",
+            len(kept_segs) == 2 and kept_segs[1].text == "ประโยคใหม่ก็สำคัญ",
+            str([s.text for s in kept_segs]),
+        )
+
+        async def _cancel_span(_path: Path) -> transcriber.TranscriptionResult:
+            raise JobCancelled("cancelled in test")
+
+        cancel_propagated = False
+        try:
+            asyncio.run(
+                recitation.recover_arabic(
+                    wav_path=wave_path,
+                    segments=[transcriber.Segment(id=0, start=0.0, end=2.0, text="ทดสอบ", language="th")],
+                    spans=[{"start": 0.0, "end": 1.5, "start_id": 0, "end_id": 0, "kind": "quran", "confidence": 0.9}],
+                    transcribe_span=_cancel_span,
+                )
+            )
+        except JobCancelled:
+            cancel_propagated = True
+        check(
+            "recitation: recover_arabic propagates JobCancelled instead of swallowing it",
+            cancel_propagated,
+        )
+
+        # Ensure VRAM unload happens even when engine.transcribe raises.
+        unload_called = {"count": 0}
+        class _FailingEngine:
+            def transcribe(self, *_a: Any, **_kw: Any) -> Any:
+                raise transcriber.TranscriptionError("boom")
+        def _fake_release(_eng: Any, *, unload: bool = False) -> bool:
+            if unload:
+                unload_called["count"] += 1
+            return True
+        real_engine_for = sidecar_main._engine_for
+        real_acquire = transcriber.acquire_transcriber_lease
+        real_release = transcriber.release_transcriber_lease
+        real_extract = transcriber.extract_audio
+        real_peaks = transcriber.compute_waveform_peaks
+        def _fake_extract(_src: Any, dst: Any, **_kw: Any) -> Path:
+            target = Path(dst)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"WAV")
+            return target
+        try:
+            sidecar_main._engine_for = lambda _body: _FailingEngine()  # type: ignore[assignment]
+            transcriber.acquire_transcriber_lease = lambda _e: None  # type: ignore[assignment]
+            transcriber.release_transcriber_lease = _fake_release  # type: ignore[assignment]
+            transcriber.extract_audio = _fake_extract  # type: ignore[assignment]
+            transcriber.compute_waveform_peaks = lambda _p: []  # type: ignore[assignment]
+            from fastapi.testclient import TestClient
+
+            client_vram = TestClient(sidecar_main.app)
+            resp_vram = client_vram.post(
+                "/extract-and-transcribe",
+                json={"file_path": str(source), "use_local_whisper": True, "auto_unload": True, "detect_arabic": False, "group_sentences": False},
+            )
+            check(
+                "main: Whisper lease released & unloaded even when transcribe() fails",
+                resp_vram.status_code == 503 and unload_called["count"] == 1,
+                f"status={resp_vram.status_code} unloads={unload_called['count']}",
+            )
+            # Verify a successful transcription keeps its extracted WAV on disk.
+            class _OkEngine:
+                def transcribe(self, *_a: Any, **_kw: Any) -> Any:
+                    return transcriber.TranscriptionResult(
+                        segments=[transcriber.Segment(id=0, start=0.0, end=1.0, text="สวัสดี", language="th")],
+                        duration=1.0,
+                        language="th",
+                        language_probability=0.99,
+                        model="tiny",
+                        device="cpu",
+                        compute_type="int8",
+                        vram_unloaded=False,
+                    )
+            sidecar_main._engine_for = lambda _body: _OkEngine()  # type: ignore[assignment]
+            resp_ok = client_vram.post(
+                "/extract-and-transcribe",
+                json={"file_path": str(source), "use_local_whisper": True, "auto_unload": False, "detect_arabic": False, "group_sentences": False},
+            )
+            ok_audio = resp_ok.json().get("audio_path") if resp_ok.status_code == 200 else ""
+            check(
+                "main: successful transcription retains extracted WAV on disk",
+                resp_ok.status_code == 200 and bool(ok_audio) and Path(ok_audio).is_file(),
+                f"status={resp_ok.status_code} audio={ok_audio}",
+            )
+            if ok_audio:
+                Path(ok_audio).unlink(missing_ok=True)
+
+            # Wave 2 regressions: apostrophe filter escaping, Arabic RTL BiDi marks,
+            # case-insensitive duplicate guard, and non-retryable os.replace error.
+            escaped_apos = renderer.escape_filter_path(Path("/tmp/Mu'adh/test.ass"))
+            check(
+                "renderer: escape_filter_path escapes apostrophes for FFmpeg single quotes",
+                "'\\\\\\''" in escaped_apos,
+                escaped_apos,
+            )
+            rtl_ass = subtitle_gen.build_ass(
+                [subtitle_gen.Cue(0.0, 2.0, arabic="بِسْمِ اللَّهِ (1:1)")],
+                resolution="1080x1920",
+            ).content
+            check(
+                "subtitle_gen: Arabic Dialogue wraps physical line in RTL embedding",
+                "\u202Bبِسْمِ اللَّهِ (1:1)\u202C" in rtl_ass,
+            )
+            used_ci: set[Any] = set()
+            p1 = sidecar_main._unique_output_path(Path("/tmp/out/Intro.mp4"), index=0, used_names=used_ci)
+            p2 = sidecar_main._unique_output_path(Path("/tmp/out/intro.mp4"), index=1, used_names=used_ci)
+            check(
+                "main: _unique_output_path deduplicates case-insensitively",
+                p1.name == "Intro.mp4" and p2.name == "intro_02.mp4",
+                f"{p1.name}, {p2.name}",
+            )
+            non_retry = renderer.RenderError("locked", fallback_allowed=False)
+            check(
+                "renderer: RenderError carries fallback_allowed=False",
+                non_retry.fallback_allowed is False,
+            )
+
+            # Wave 3 regressions: Host allowlist, TAFSEER_AUTH_TOKEN, and loopback /health probe.
+            evil_host_resp = client_vram.get("/health", headers={"Host": "evil.com"})
+            check(
+                "security: non-loopback Host header rejected with 403",
+                evil_host_resp.status_code == 403,
+                f"status={evil_host_resp.status_code}",
+            )
+            prev_auth_token = os.environ.get("TAFSEER_AUTH_TOKEN")
+            try:
+                os.environ["TAFSEER_AUTH_TOKEN"] = "wave3-test-secret"
+                no_tok = client_vram.get("/health")
+                bad_tok = client_vram.get("/health", headers={"X-Tafseer-Token": "wrong"})
+                good_tok = client_vram.get(
+                    "/health", headers={"X-Tafseer-Token": "wave3-test-secret"}
+                )
+                check(
+                    "security: TAFSEER_AUTH_TOKEN enforces X-Tafseer-Token",
+                    no_tok.status_code == 401
+                    and bad_tok.status_code == 401
+                    and good_tok.status_code == 200,
+                    f"no={no_tok.status_code} bad={bad_tok.status_code} good={good_tok.status_code}",
+                )
+            finally:
+                if prev_auth_token is None:
+                    os.environ.pop("TAFSEER_AUTH_TOKEN", None)
+                else:
+                    os.environ["TAFSEER_AUTH_TOKEN"] = prev_auth_token
+            bad_ollama = client_vram.get(
+                "/health", params={"ollama_base_url": "http://example.com"}
+            )
+            check(
+                "security: GET /health rejects non-loopback ollama_base_url with 400",
+                bad_ollama.status_code == 400,
+                f"status={bad_ollama.status_code}",
+            )
+        finally:
+            sidecar_main._engine_for = real_engine_for
+            transcriber.acquire_transcriber_lease = real_acquire
+            transcriber.release_transcriber_lease = real_release
+            transcriber.extract_audio = real_extract
+            transcriber.compute_waveform_peaks = real_peaks
     except ImportError as exc:  # pragma: no cover - fastapi is a sidecar dependency
         check(
             "unload: deferred release helper is importable from the sidecar",

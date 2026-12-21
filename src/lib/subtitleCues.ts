@@ -759,8 +759,19 @@ function finalise(
       !last.arabic &&
       !previous.arabic
     ) {
-      const prevFlat = previous.thai.replace(/\n+/g, "").trim();
-      const lastFlat = last.thai.replace(/\n+/g, "").trim();
+      const joinFlat = (text: string) =>
+        text
+          .split(/\n+/)
+          .map((part) => part.trim())
+          .filter(Boolean)
+          .reduce((acc, part) => {
+            if (!acc) return part;
+            return isThai(acc.slice(-1)) && isThai(part.charAt(0))
+              ? `${acc}${part}`
+              : `${acc} ${part}`;
+          }, "");
+      const prevFlat = joinFlat(previous.thai);
+      const lastFlat = joinFlat(last.thai);
       const sep = isThai(prevFlat.slice(-1)) && isThai(lastFlat.charAt(0)) ? "" : " ";
       const merged = wrapSubtitleText(`${prevFlat}${sep}${lastFlat}`, maxCharsPerLine);
       if (merged.split("\n").length <= maxLines) {

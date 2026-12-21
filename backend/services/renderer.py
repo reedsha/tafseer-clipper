@@ -26,6 +26,7 @@ from pathlib import Path
 
 import config
 from services import subtitle_gen
+from services.cancel import JobCancelled
 
 logger = logging.getLogger("tafseer.renderer")
 
@@ -34,6 +35,10 @@ CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 class RenderError(RuntimeError):
     """Raised when FFmpeg cannot produce the requested clip."""
+
+    def __init__(self, message: str, *, fallback_allowed: bool = True) -> None:
+        super().__init__(message)
+        self.fallback_allowed = fallback_allowed
 
 
 # --------------------------------------------------------------------------- #
@@ -189,6 +194,16 @@ def _run_nvenc_probe() -> dict:
                 "yuv420p",
                 "-c:v",
                 "h264_nvenc",
+                "-preset",
+                "p5",
+                "-rc",
+                "vbr",
+                "-cq",
+                "21",
+                "-b:v",
+                "0",
+                "-profile:v",
+                "high",
                 "-f",
                 "null",
                 "-",
@@ -284,7 +299,9 @@ def escape_filter_path(path: str | Path) -> str:
     """
     text = str(Path(path).resolve()).replace("\\", "/")
     text = text.replace(":", "\\:")
-    text = text.replace("'", "\\'")
+    # Inside FFmpeg single-quoted filter values, \' is NOT an escape — close
+    # the quote, emit an escaped apostrophe, and reopen the quote.
+    text = text.replace("'", "'\\\\\\''")
     return text
 
 
@@ -332,13 +349,17 @@ def build_filtergraph(
             f":fontsdir='{escape_filter_path(resolved_fonts)}'"
         )
 
+    blur_w = max(2, (width // 4) // 2 * 2)
+    blur_h = max(2, (height // 4) // 2 * 2)
+    norm_sar = "scale=trunc(iw*sar/2)*2:ih,setsar=1"
     if not inserts:
         if framing == "blur-fill":
             tail = f",{ass}" if ass is not None else ",setsar=1"
             return (
-                f"[0:v]setpts=PTS-STARTPTS,split=2[main][bg];"
-                f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
-                f"crop={width}:{height},boxblur=20:5,setsar=1[blurred];"
+                f"[0:v]setpts=PTS-STARTPTS,{norm_sar},split=2[main][bg];"
+                f"[bg]scale={blur_w}:{blur_h}:force_original_aspect_ratio=increase,"
+                f"crop={blur_w}:{blur_h},boxblur=5:3,"
+                f"scale={width}:{height}:flags=bilinear,setsar=1[blurred];"
                 f"[main]scale={width}:{height}:force_original_aspect_ratio=decrease:"
                 f"force_divisible_by=2:flags=lanczos,setsar=1[fg];"
                 f"[blurred][fg]overlay=(W-w)/2:(H-h)/2{tail}[outv]"
@@ -347,29 +368,32 @@ def build_filtergraph(
         if framing == "center-crop":
             tail = f",{ass}" if ass is not None else ""
             return (
-                f"[0:v]setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"[0:v]setpts=PTS-STARTPTS,{norm_sar},"
+                f"scale={width}:{height}:force_original_aspect_ratio=increase,"
                 f"crop={width}:{height},setsar=1{tail}[outv]"
             )
 
-        raise RenderError(f"Unsupported framing mode '{framing}'")
+        raise RenderError(f"Unsupported framing mode '{framing}'", fallback_allowed=False)
 
     parts: list[str] = []
     if framing == "blur-fill":
         parts.append(
-            f"[0:v]setpts=PTS-STARTPTS,split=2[main][bg];"
-            f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height},boxblur=20:5,setsar=1[blurred];"
+            f"[0:v]setpts=PTS-STARTPTS,{norm_sar},split=2[main][bg];"
+            f"[bg]scale={blur_w}:{blur_h}:force_original_aspect_ratio=increase,"
+            f"crop={blur_w}:{blur_h},boxblur=5:3,"
+            f"scale={width}:{height}:flags=bilinear,setsar=1[blurred];"
             f"[main]scale={width}:{height}:force_original_aspect_ratio=decrease:"
             f"force_divisible_by=2:flags=lanczos,setsar=1[fg];"
             f"[blurred][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[base0]"
         )
     elif framing == "center-crop":
         parts.append(
-            f"[0:v]setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"[0:v]setpts=PTS-STARTPTS,{norm_sar},"
+            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
             f"crop={width}:{height},setsar=1[base0]"
         )
     else:
-        raise RenderError(f"Unsupported framing mode '{framing}'")
+        raise RenderError(f"Unsupported framing mode '{framing}'", fallback_allowed=False)
 
     for idx, ins in enumerate(inserts):
         input_idx = idx + 1
@@ -377,31 +401,53 @@ def build_filtergraph(
         bh = max(2, min(height, round(ins.height * height / 2) * 2))
         bx = max(0, min(width - bw, round(ins.x * width)))
         by = max(0, min(height - bh, round(ins.y * height)))
+        suffix = ins.path.suffix.lower()
+        is_static_image = ins.kind == "image" and suffix != ".gif"
+        dur = max(0.05, ins.end - ins.start)
+        needs_alpha = (
+            ins.fade > 0
+            or ins.fit == "contain"
+            or suffix in {".png", ".webp", ".gif"}
+        )
 
         ins_label = f"ins_{idx}"
         if ins.fit == "blur-fill":
-            blur_r = max(1, min(20, min(bw, bh) // 4 - 1))
+            min_dim = min(bw, bh)
+            if min_dim >= 6:
+                blur_r = max(1, min(20, min_dim // 4 - 1))
+                cr = max(0, min(blur_r, min_dim // 4 - 1))
+                blur_expr = f"boxblur={blur_r}:5:cr={cr}:cp=5,"
+            else:
+                blur_expr = ""
             parts.append(
-                f"[{input_idx}:v]split=2[ib_m_{idx}][ib_b_{idx}];"
+                f"[{input_idx}:v]{norm_sar},split=2[ib_m_{idx}][ib_b_{idx}];"
                 f"[ib_b_{idx}]scale={bw}:{bh}:force_original_aspect_ratio=increase,"
-                f"crop={bw}:{bh},boxblur={blur_r}:5,setsar=1[ib_blur_{idx}];"
+                f"crop={bw}:{bh},{blur_expr}setsar=1[ib_blur_{idx}];"
                 f"[ib_m_{idx}]scale={bw}:{bh}:force_original_aspect_ratio=decrease:"
                 f"force_divisible_by=2:flags=lanczos,setsar=1[ib_fg_{idx}];"
                 f"[ib_blur_{idx}][ib_fg_{idx}]overlay=(W-w)/2:(H-h)/2,setsar=1[{ins_label}_raw]"
             )
         elif ins.fit == "contain":
             parts.append(
-                f"[{input_idx}:v]scale={bw}:{bh}:force_original_aspect_ratio=decrease:"
+                f"[{input_idx}:v]{norm_sar},scale={bw}:{bh}:force_original_aspect_ratio=decrease:"
                 f"force_divisible_by=2:flags=lanczos,setsar=1[{ins_label}_raw]"
             )
         else:
             parts.append(
-                f"[{input_idx}:v]scale={bw}:{bh}:force_original_aspect_ratio=increase:"
+                f"[{input_idx}:v]{norm_sar},scale={bw}:{bh}:force_original_aspect_ratio=increase:"
                 f"flags=lanczos,crop={bw}:{bh},setsar=1[{ins_label}_raw]"
             )
 
-        post_filters = ["format=yuva420p", f"setpts=PTS-STARTPTS+{ins.start:.3f}/TB"]
-        dur = max(0.05, ins.end - ins.start)
+        post_filters: list[str] = []
+        if is_static_image and ins.fade > 0 and dur >= 0.1:
+            # Preprocess static image once, then loop cheap frames for fade.
+            post_filters.append("loop=loop=-1:size=1:start=0,setpts=N/25/TB")
+        if needs_alpha:
+            post_filters.append("format=yuva420p")
+        if not (is_static_image and ins.fade > 0 and dur >= 0.1):
+            post_filters.append(f"setpts=PTS-STARTPTS+{ins.start:.3f}/TB")
+        else:
+            post_filters.append(f"setpts=PTS+{ins.start:.3f}/TB")
         if ins.fade > 0 and dur >= 0.1:
             fade_d = min(ins.fade, dur / 2.0)
             out_st = max(ins.start, ins.end - fade_d)
@@ -420,7 +466,7 @@ def build_filtergraph(
         out_label = "[outv]" if (ass is None and idx == len(inserts) - 1) else f"[base{idx + 1}]"
         parts.append(
             f"[base{idx}][{ins_label}]overlay=x={ox}:y={oy}:shortest=0:"
-            f"eof_action=pass:enable='between(t,{ins.start:.3f},{ins.end:.3f})'{out_label}"
+            f"eof_action=repeat:enable='between(t,{ins.start:.3f},{ins.end:.3f})'{out_label}"
         )
 
     if ass is not None:
@@ -505,16 +551,19 @@ def build_ffmpeg_args(
     for ins in inserts:
         ins_dur = max(0.05, ins.end - ins.start)
         if ins.kind == "image":
-            args += [
-                "-framerate",
-                "25",
-                "-loop",
-                "1",
-                "-t",
-                f"{ins_dur:.3f}",
-                "-i",
-                str(ins.path),
-            ]
+            if ins.path.suffix.lower() == ".gif":
+                args += [
+                    "-ignore_loop",
+                    "0",
+                    "-t",
+                    f"{ins_dur:.3f}",
+                    "-i",
+                    str(ins.path),
+                ]
+            else:
+                # Feed a single decoded frame; filtergraph handles loop/fade or
+                # overlay eof_action=repeat handles static hold.
+                args += ["-i", str(ins.path)]
         else:
             args += [
                 "-ss",
@@ -533,6 +582,8 @@ def build_ffmpeg_args(
         "0:a?",
         "-sn",
         "-dn",
+        "-t",
+        f"{max(0.05, duration):.3f}",
     ]
     args += encode_settings(encoder).args
     if threads > 0:
@@ -615,7 +666,15 @@ def _start_watchdog(
     return thread
 
 
-def _run_once(job: RenderJob, encoder: str, ffmpeg: str) -> Iterator[dict]:
+def _run_once(
+    job: RenderJob,
+    encoder: str,
+    ffmpeg: str,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> Iterator[dict]:
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelled("Render cancelled before starting FFmpeg.")
     graph = build_filtergraph(
         resolution=job.resolution,
         framing=job.framing,
@@ -645,7 +704,8 @@ def _run_once(job: RenderJob, encoder: str, ffmpeg: str) -> Iterator[dict]:
         job.output.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise RenderError(
-            f"Cannot create the output directory '{job.output.parent}': {exc}"
+            f"Cannot create the output directory '{job.output.parent}': {exc}",
+            fallback_allowed=False,
         ) from exc
     stderr_tail: deque[str] = deque(maxlen=40)
     started = time.monotonic()
@@ -662,7 +722,7 @@ def _run_once(job: RenderJob, encoder: str, ffmpeg: str) -> Iterator[dict]:
             creationflags=CREATE_NO_WINDOW,
         )
     except OSError as exc:
-        raise RenderError(f"Could not start FFmpeg: {exc}") from exc
+        raise RenderError(f"Could not start FFmpeg: {exc}", fallback_allowed=False) from exc
 
     _register_process(process)
 
@@ -676,17 +736,36 @@ def _run_once(job: RenderJob, encoder: str, ffmpeg: str) -> Iterator[dict]:
     state = _WatchdogState()
     watchdog = _start_watchdog(process, timeout, state)
 
+    stop_cancel_watch = threading.Event()
+    cancel_thread: threading.Thread | None = None
+    if cancel_event is not None:
+        def _watch_cancel() -> None:
+            while not stop_cancel_watch.is_set() and process.poll() is None:
+                if cancel_event.is_set():
+                    _kill_process(process)
+                    return
+                stop_cancel_watch.wait(0.1)
+
+        cancel_thread = threading.Thread(
+            target=_watch_cancel, name="render-cancel-watch", daemon=True
+        )
+        cancel_thread.start()
+
     total = max(0.05, float(job.duration))
     last_ratio = -1.0
     last_emit = 0.0
     returncode = -1
-    # True only when FFmpeg exited 0 with a complete output file; anything else
-    # (cancel, watchdog kill, failure) leaves a truncated MP4 that must go.
     completed = False
+    replace_error: OSError | None = None
+    cancelled = False
 
     try:
         assert process.stdout is not None
         for raw_line in process.stdout:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                _kill_process(process)
+                break
             key, _, value = raw_line.strip().partition("=")
             ratio = last_ratio
             if key == "out_time_us":
@@ -713,74 +792,113 @@ def _run_once(job: RenderJob, encoder: str, ffmpeg: str) -> Iterator[dict]:
                     "elapsed": round(now - started, 2),
                 }
     except GeneratorExit:
-        # The SSE client disconnected: stop FFmpeg instead of waiting it out.
+        cancelled = True
         _kill_process(process)
         raise
     except BaseException:
-        # Any read/parse failure must not leave FFmpeg running (the old code
-        # waited on the process without killing it and could deadlock).
         _kill_process(process)
         raise
     finally:
+        stop_cancel_watch.set()
         _unregister_process(process)
         returncode = process.wait()
+        if cancel_thread is not None:
+            cancel_thread.join(timeout=2)
         watchdog.join(timeout=5)
         reader.join(timeout=5)
-        if returncode == 0 and staging.is_file() and staging.stat().st_size > 0:
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+        if (
+            not cancelled
+            and returncode == 0
+            and staging.is_file()
+            and staging.stat().st_size > 0
+        ):
             try:
                 os.replace(staging, job.output)
                 completed = True
             except OSError as exc:
+                replace_error = exc
                 logger.warning("Could not finalize rendered output %s: %s", job.output, exc)
                 with contextlib.suppress(OSError):
                     staging.unlink(missing_ok=True)
         else:
-            # A killed or failed FFmpeg leaves a partial, unplayable MP4;
-            # clean up only the staging file so any prior good output survives.
             try:
                 staging.unlink(missing_ok=True)
             except OSError as exc:
                 logger.warning("Could not remove partial staging output %s: %s", staging, exc)
 
+    if cancelled:
+        raise JobCancelled("Render cancelled by client.")
+
     if state.timed_out:
         detail = " | ".join(list(stderr_tail)[-3:]) or "no FFmpeg output"
         raise RenderError(
             f"{encoder} was still running after {timeout:.0f}s and was "
-            f"terminated by the watchdog: {detail}"
+            f"terminated by the watchdog: {detail}",
+            fallback_allowed=False,
+        )
+
+    if replace_error is not None:
+        raise RenderError(
+            f"Could not write output file '{job.output}' ({replace_error}). "
+            "Close any player holding the file open and retry.",
+            fallback_allowed=False,
         )
 
     if returncode != 0 or not completed or not job.output.is_file():
         detail = " | ".join(list(stderr_tail)[-3:]) or "unknown FFmpeg error"
-        raise RenderError(f"{encoder} failed (exit {returncode}): {detail}")
+        lowered = detail.lower()
+        non_encoder_err = any(
+            token in lowered
+            for token in (
+                "no such file or directory",
+                "permission denied",
+                "invalid argument",
+                "error initializing complex filters",
+                "no such filter",
+                "option not found",
+                "invalid data found",
+                "cannot find a matching stream",
+            )
+        )
+        raise RenderError(
+            f"{encoder} failed (exit {returncode}): {detail}",
+            fallback_allowed=not non_encoder_err,
+        )
 
 
-def render(job: RenderJob) -> Iterator[dict]:
+def render(
+    job: RenderJob,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> Iterator[dict]:
     """Render one clip, yielding progress dicts; NVENC falls back to CPU.
 
-    The fallback re-runs the whole clip with ``libx264`` because an NVENC
-    failure (missing GPU, driver mismatch, session limit) leaves a partial file.
+    The fallback re-runs the whole clip with ``libx264`` only when NVENC itself
+    fails (missing GPU, driver mismatch, session limit) — never on file locks,
+    timeouts, cancellations, or filtergraph errors.
     """
     ffmpeg = config.ffmpeg_path()
     if not ffmpeg:
         raise RenderError(
             "ffmpeg.exe was not found. Place it in src-tauri/binaries/ or set "
-            "TAFSEER_FFMPEG."
+            "TAFSEER_FFMPEG.",
+            fallback_allowed=False,
         )
     if not job.source.is_file():
-        raise RenderError(f"Source video not found: {job.source}")
+        raise RenderError(f"Source video not found: {job.source}", fallback_allowed=False)
     if job.ass_path is not None and not job.ass_path.is_file():
-        raise RenderError(f"Subtitle file not found: {job.ass_path}")
+        raise RenderError(f"Subtitle file not found: {job.ass_path}", fallback_allowed=False)
     for ins in job.inserts:
         if not ins.path.is_file():
-            raise RenderError(f"Insert media not found: {ins.path}")
+            raise RenderError(f"Insert media not found: {ins.path}", fallback_allowed=False)
 
     attempts: list[str] = []
     if job.use_nvenc:
         if nvenc_available():
             attempts.append("h264_nvenc")
         else:
-            # Keep the UI's "NVENC unavailable - using CPU" toast, but do not
-            # pay for a doomed NVENC encode before the fallback.
             yield {
                 "stage": "fallback",
                 "encoder": "libx264",
@@ -796,20 +914,22 @@ def render(job: RenderJob) -> Iterator[dict]:
     last_error: RenderError | None = None
     for attempt_index, encoder in enumerate(attempts):
         try:
-            yield from _run_once(job, encoder, ffmpeg)
+            yield from _run_once(job, encoder, ffmpeg, cancel_event=cancel_event)
+        except JobCancelled:
+            raise
         except RenderError as exc:
             last_error = exc
+            if not exc.fallback_allowed or attempt_index + 1 >= len(attempts):
+                break
             logger.warning("encoder %s failed, falling back: %s", encoder, exc)
-            if attempt_index + 1 < len(attempts):
-                yield {
-                    "stage": "fallback",
-                    "encoder": attempts[attempt_index + 1],
-                    "failed_encoder": encoder,
-                    "clip_progress": 0.0,
-                    "reason": str(exc)[:300],
-                }
-                continue
-            break
+            yield {
+                "stage": "fallback",
+                "encoder": attempts[attempt_index + 1],
+                "failed_encoder": encoder,
+                "clip_progress": 0.0,
+                "reason": str(exc)[:300],
+            }
+            continue
         else:
             yield {
                 "stage": "encoded",
@@ -819,4 +939,4 @@ def render(job: RenderJob) -> Iterator[dict]:
             }
             return
 
-    raise last_error or RenderError("FFmpeg could not render the clip")
+    raise last_error or RenderError("FFmpeg could not render the clip", fallback_allowed=False)

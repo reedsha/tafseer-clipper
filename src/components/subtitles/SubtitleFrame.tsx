@@ -41,6 +41,7 @@ export function SubtitleFrame({
 }: SubtitleFrameProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const backdropCanvasRef = useRef<HTMLCanvasElement>(null);
   const play = ASS_RESOLUTIONS[resolution];
   const [box, setBox] = useState({ width: 200, height: 356 });
   const mediaSrc = useMemo(() => toMediaSrc(video?.sourcePath), [video?.sourcePath]);
@@ -84,28 +85,55 @@ export function SubtitleFrame({
         className="relative shrink-0 overflow-hidden rounded-lg border border-border bg-black"
       >
         {mediaSrc ? (
-          <video
-            key={mediaSrc}
-            ref={videoRef}
-            src={mediaSrc}
-            muted
-            playsInline
-            preload="metadata"
-            aria-label="Selected clip frame"
-            className={cn(
-              "absolute inset-0 size-full",
-              portrait && framing === "blur-fill" ? "object-contain" : "object-cover",
-            )}
-            onLoadedMetadata={() => {
-              const element = videoRef.current;
-              if (!element) return;
-              const duration = Number.isFinite(element.duration) ? element.duration : Infinity;
-              element.currentTime = Math.min(
-                Math.max(0, (video?.clipStart ?? 0) + 0.05),
-                Math.max(0, duration - 0.05),
-              );
-            }}
-          />
+          <>
+            {portrait && framing === "blur-fill" ? (
+              <canvas
+                ref={backdropCanvasRef}
+                width={180}
+                height={320}
+                aria-hidden
+                className="pointer-events-none absolute inset-0 size-full scale-110 object-cover blur-2xl"
+              />
+            ) : null}
+            <video
+              key={mediaSrc}
+              ref={videoRef}
+              src={mediaSrc}
+              muted
+              playsInline
+              preload="metadata"
+              aria-label="Selected clip frame"
+              className={cn(
+                "absolute inset-0 size-full",
+                portrait && framing === "blur-fill" ? "object-contain" : "object-cover",
+              )}
+              onLoadedData={() => {
+                if (!(portrait && framing === "blur-fill")) return;
+                const el = videoRef.current;
+                const canvas = backdropCanvasRef.current;
+                if (!el || !canvas) return;
+                const ctx = canvas.getContext("2d");
+                if (ctx) ctx.drawImage(el, 0, 0, canvas.width, canvas.height);
+              }}
+              onSeeked={() => {
+                if (!(portrait && framing === "blur-fill")) return;
+                const el = videoRef.current;
+                const canvas = backdropCanvasRef.current;
+                if (!el || !canvas) return;
+                const ctx = canvas.getContext("2d");
+                if (ctx) ctx.drawImage(el, 0, 0, canvas.width, canvas.height);
+              }}
+              onLoadedMetadata={() => {
+                const element = videoRef.current;
+                if (!element) return;
+                const duration = Number.isFinite(element.duration) ? element.duration : Infinity;
+                element.currentTime = Math.min(
+                  Math.max(0, (video?.clipStart ?? 0) + 0.05),
+                  Math.max(0, duration - 0.05),
+                );
+              }}
+            />
+          </>
         ) : (
           <div className="pointer-events-none absolute inset-0" aria-hidden>
             <div className="absolute inset-y-0 left-1/3 border-l border-dashed border-foreground/10" />

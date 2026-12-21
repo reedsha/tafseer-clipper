@@ -31,6 +31,15 @@ export function unloadImportedFont(key: string): void {
   registered.delete(key);
 }
 
+export function unloadAllImportedFonts(): void {
+  if (typeof document !== "undefined") {
+    for (const face of registered.values()) {
+      document.fonts.delete(face);
+    }
+  }
+  registered.clear();
+}
+
 function styleFromName(style: string): "normal" | "italic" | "oblique" {
   const normalized = style.toLowerCase();
   if (normalized.includes("italic")) return "italic";
@@ -39,8 +48,14 @@ function styleFromName(style: string): "normal" | "italic" | "oblique" {
 }
 
 function weightFromName(style: string): string {
-  const normalized = style.toLowerCase();
+  const normalized = style.toLowerCase().replace(/[\s_-]+/g, "");
+  if (normalized.includes("black") || normalized.includes("heavy")) return "900";
+  if (normalized.includes("extrabold") || normalized.includes("ultrabold")) return "800";
+  if (normalized.includes("semibold") || normalized.includes("demibold")) return "600";
   if (normalized.includes("bold")) return "700";
+  if (normalized.includes("medium")) return "500";
+  if (normalized.includes("extralight") || normalized.includes("ultralight")) return "200";
+  if (normalized.includes("thin") || normalized.includes("hairline")) return "100";
   if (normalized.includes("light")) return "300";
   return "400";
 }

@@ -44,20 +44,35 @@ function textShadow(outlinePx: number, color: string, shadowPx: number): string 
   return layers.length ? layers.join(", ") : undefined;
 }
 
+function safeFontFamily(name: string): string {
+  return `'${name.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+}
+
+function stripBlankAssLines(text: string): string {
+  return text
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
 function lineStyle(
   metrics: PreviewLineMetrics,
   line: AssStyle,
   kind: "arabic" | "thai",
   scale: number,
+  draftDeltaPx = 0,
 ): CSSProperties {
   return {
-    bottom: metrics.bottomPx,
+    bottom: Math.max(0, metrics.bottomPx + draftDeltaPx * scale),
     left: metrics.leftPx,
     right: metrics.rightPx,
     fontFamily:
       kind === "arabic"
-        ? `'${line.font}', 'Noto Naskh Arabic', 'Traditional Arabic', serif`
-        : `'${line.font}', 'Leelawadee UI', 'Tahoma', sans-serif`,
+        ? `${safeFontFamily(line.font)}, 'Noto Naskh Arabic', 'Traditional Arabic', serif`
+        : `${safeFontFamily(line.font)}, 'Leelawadee UI', 'Tahoma', sans-serif`,
     fontSize: `${metrics.fontPx}px`,
     lineHeight: `${line.lineHeightPad}`,
     fontWeight: line.bold ? 700 : 400,
@@ -69,14 +84,13 @@ function lineStyle(
   };
 }
 
-/** BorderStyle 3: the `.ass` box is BackColour behind the text; mirror it. */
+/** BorderStyle 3: match libass uniform `Outline` box padding without double-darkening. */
 function boxStyle(line: AssStyle, metrics: PreviewLineMetrics): CSSProperties | undefined {
   return line.boxOpacity > 0
     ? {
+        display: "inline-block",
         backgroundColor: `rgba(0, 0, 0, ${Math.min(1, Math.max(0, line.boxOpacity))})`,
-        padding: `${metrics.outlinePx}px ${metrics.outlinePx * 2}px`,
-        boxDecorationBreak: "clone" as const,
-        WebkitBoxDecorationBreak: "clone" as const,
+        padding: `${metrics.outlinePx}px`,
       }
     : undefined;
 }
@@ -109,7 +123,12 @@ export function SubtitleOverlay({
   const arabicMetrics = previewLineMetrics(styles.arabic, resolution, width);
   const thaiMetrics = previewLineMetrics(styles.thai, resolution, width);
   const [selectedLine, setSelectedLine] = useState<SubtitleLine | null>(null);
-  const dragRef = useRef<{ kind: SubtitleLine; lastY: number } | null>(null);
+  const [draftDelta, setDraftDelta] = useState<{ kind: SubtitleLine; deltaExportPx: number } | null>(
+    null,
+  );
+  const dragRef = useRef<{ kind: SubtitleLine; startY: number; deltaExportPx: number } | null>(
+    null,
+  );
 
   function beginDrag(kind: SubtitleLine, event: PointerEvent<HTMLParagraphElement>) {
     if (!interactive || !onNudgeLine) return;
@@ -117,25 +136,30 @@ export function SubtitleOverlay({
     event.stopPropagation();
     event.preventDefault();
     setSelectedLine(kind);
-    dragRef.current = { kind, lastY: event.clientY };
+    dragRef.current = { kind, startY: event.clientY, deltaExportPx: 0 };
+    setDraftDelta({ kind, deltaExportPx: 0 });
     event.currentTarget.setPointerCapture(event.pointerId);
   }
 
   function moveDrag(event: PointerEvent<HTMLParagraphElement>) {
     const drag = dragRef.current;
     if (!drag || !onNudgeLine) return;
-    // Screen pixels → export pixels. Upward drag increases margin_v (bottom
-    // offset), so invert the pointer delta.
-    const delta = (drag.lastY - event.clientY) / scale;
-    drag.lastY = event.clientY;
-    if (delta !== 0) onNudgeLine(drag.kind, delta);
+    // Keep drag purely local until pointerup so we don't thrash projectStore/autosave.
+    const delta = (drag.startY - event.clientY) / scale;
+    drag.deltaExportPx = delta;
+    setDraftDelta({ kind: drag.kind, deltaExportPx: delta });
   }
 
   function endDrag(event: PointerEvent<HTMLParagraphElement>) {
-    if (!dragRef.current) return;
+    const drag = dragRef.current;
+    if (!drag) return;
     dragRef.current = null;
+    setDraftDelta(null);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    if (drag.deltaExportPx !== 0 && onNudgeLine) {
+      onNudgeLine(drag.kind, drag.deltaExportPx);
     }
   }
 
@@ -181,30 +205,35 @@ export function SubtitleOverlay({
     );
   }
 
+  const arabicDisplay = stripBlankAssLines(arabic);
+  const thaiDisplay = stripBlankAssLines(thai);
+  const arabicDraft = draftDelta?.kind === "arabic" ? draftDelta.deltaExportPx : 0;
+  const thaiDraft = draftDelta?.kind === "thai" ? draftDelta.deltaExportPx : 0;
+
   return (
     <div className="pointer-events-none absolute inset-0">
       {safeZone && portrait ? portraitSafeZone() : null}
 
-      {arabic ? (
+      {arabicDisplay ? (
         <p
           dir="rtl"
           lang="ar"
           className={lineClass("arabic")}
-          style={lineStyle(arabicMetrics, styles.arabic, "arabic", scale)}
+          style={lineStyle(arabicMetrics, styles.arabic, "arabic", scale, arabicDraft)}
           {...lineProps("arabic")}
         >
-          <span style={boxStyle(styles.arabic, arabicMetrics)}>{arabic}</span>
+          <span style={boxStyle(styles.arabic, arabicMetrics)}>{arabicDisplay}</span>
         </p>
       ) : null}
 
-      {thai ? (
+      {thaiDisplay ? (
         <p
           lang="th"
           className={lineClass("thai")}
-          style={lineStyle(thaiMetrics, styles.thai, "thai", scale)}
+          style={lineStyle(thaiMetrics, styles.thai, "thai", scale, thaiDraft)}
           {...lineProps("thai")}
         >
-          <span style={boxStyle(styles.thai, thaiMetrics)}>{thai}</span>
+          <span style={boxStyle(styles.thai, thaiMetrics)}>{thaiDisplay}</span>
         </p>
       ) : null}
 

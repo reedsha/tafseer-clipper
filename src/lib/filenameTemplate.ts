@@ -136,23 +136,24 @@ export interface TemplateTokens {
  * `template` may contain `{LectureName}`, `{Title}`, `{Clip}`, `{Resolution}`
  * and generic zero-padded tokens such as `{01}` or `{001}`.
  */
+const TEMPLATE_TOKEN_RE = /\{(LectureName|Title|Clip|Resolution|\d{2,3})\}/g;
+
 export function applyFileNameTemplate(template: string, tokens: TemplateTokens): string {
-  let rendered = template;
-  rendered = rendered.split("{LectureName}").join(tokens.lectureName);
-  rendered = rendered.split("{Title}").join(sanitizeWindowsFileName(tokens.title, "clip"));
-  rendered = rendered.split("{Clip}").join(String(tokens.index + 1).padStart(2, "0"));
-  rendered = rendered.split("{Resolution}").join(tokens.resolution);
-  rendered = rendered.replace(/\{(\d{2,3})\}/g, (_match, digits: string) =>
-    String(tokens.index + 1).padStart(digits.length, "0"),
-  );
-  return sanitizeWindowsFileName(rendered, `clip_${String(tokens.index + 1).padStart(2, "0")}`);
+  const safeTitle = sanitizeWindowsFileName(tokens.title, "clip");
+  const clipNum = String(tokens.index + 1).padStart(2, "0");
+  const rendered = template.replace(TEMPLATE_TOKEN_RE, (_match, token: string) => {
+    if (token === "LectureName") return tokens.lectureName;
+    if (token === "Title") return safeTitle;
+    if (token === "Clip") return clipNum;
+    if (token === "Resolution") return tokens.resolution;
+    return String(tokens.index + 1).padStart(token.length, "0");
+  });
+  return sanitizeWindowsFileName(rendered, `clip_${clipNum}`);
 }
 
 /**
  * Full output name for one clip, including the sidecar's `.mp4` fallback and
- * the duplicate-name guard. The guard is iterative: `_NN` suffixes keep
- * incrementing until the name is genuinely unused, so a clip titled `Intro_03`
- * can never collide with the generated `Intro_03.mp4`.
+ * the case-insensitive duplicate-name guard (matching Windows NTFS).
  */
 export function resolveClipFileName(
   template: string,
@@ -161,8 +162,12 @@ export function resolveClipFileName(
 ): string {
   let name = applyFileNameTemplate(template, tokens);
   if (!name.toLowerCase().endsWith(".mp4")) name += ".mp4";
-  if (!usedNames.has(name)) {
-    usedNames.add(name);
+  const hasName = (candidate: string) => usedNames.has(candidate.toLowerCase());
+  const addName = (candidate: string) => {
+    usedNames.add(candidate.toLowerCase());
+  };
+  if (!hasName(name)) {
+    addName(name);
     return name;
   }
 
@@ -172,19 +177,34 @@ export function resolveClipFileName(
   // Start from the sidecar's `index + 1` suffix, then keep re-checking.
   let attempt = tokens.index + 1;
   let candidate = `${stem}_${String(attempt).padStart(2, "0")}${extension}`;
-  while (usedNames.has(candidate)) {
+  while (hasName(candidate)) {
     attempt += 1;
     candidate = `${stem}_${String(attempt).padStart(2, "0")}${extension}`;
   }
-  usedNames.add(candidate);
+  addName(candidate);
   return candidate;
 }
 
-/** The sidecar's default output folder: `<source folder>\exports`. */
+/** The sidecar's default output folder: `<source folder><sep>exports`. */
 export function defaultOutputDirectory(sourcePath: string | null): string {
   if (!sourcePath) return "";
   const parent = fileParent(sourcePath);
-  return parent ? `${parent}\\exports` : "exports";
+  if (!parent) return "exports";
+  const sep = sourcePath.includes("\\") ? "\\" : "/";
+  const trimmed = parent.replace(/[\\/]+$/, "");
+  return `${trimmed}${sep}exports`;
+}
+
+/**
+ * Insert a placeholder token before a trailing `.mp4` extension so clicking a
+ * token chip never produces `{LectureName}.mp4{Title}`.
+ */
+export function insertTemplateToken(template: string, token: string): string {
+  const match = /^([\s\S]*?)(\.mp4)$/i.exec(template);
+  const stem = match ? match[1] : template;
+  const ext = match ? match[2] : "";
+  const needsSep = stem.length > 0 && !/[_\-. ]$/.test(stem);
+  return `${stem}${needsSep ? "_" : ""}${token}${ext}`;
 }
 
 export const TEMPLATE_TOKEN_HINTS: { token: string; description: string }[] = [
