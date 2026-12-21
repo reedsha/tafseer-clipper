@@ -72,6 +72,35 @@ pub fn validate_session_path(
             path.display()
         ));
     }
+    // Reject symlinks on any existing prefix component inside `root` (and the target itself).
+    let mut cursor = root.to_path_buf();
+    for component in relative.components() {
+        cursor.push(component);
+        if let Ok(meta) = std::fs::symlink_metadata(&cursor) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Symlinks are not permitted in session paths: {}",
+                    cursor.display()
+                ));
+            }
+        }
+    }
+    // When `root` already exists, verify the nearest existing ancestor resolves inside it.
+    if let Ok(canon_root) = std::fs::canonicalize(root) {
+        let mut ancestor = path.parent();
+        while let Some(dir) = ancestor {
+            if let Ok(canon_dir) = std::fs::canonicalize(dir) {
+                if !canon_dir.starts_with(&canon_root) {
+                    return Err(format!(
+                        "Access denied: {} resolves outside the projects folder",
+                        path.display()
+                    ));
+                }
+                break;
+            }
+            ancestor = dir.parent();
+        }
+    }
     Ok(())
 }
 
@@ -312,6 +341,34 @@ mod tests {
         let stream = root.join("uuid").join("session.tafseer:evil.bin");
         let stream_verdict = validate_session_path(&root, &stream, binary);
         assert!(stream_verdict.is_err(), "an alternate stream was accepted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_rejects_symlinks_escaping_root() {
+        use std::os::unix::fs::symlink;
+        let scratch = ScratchDir::new("symlink");
+        let root = scratch.path().join("projects");
+        let outside = scratch.path().join("outside");
+        std::fs::create_dir_all(&root).expect("create root");
+        std::fs::create_dir_all(&outside).expect("create outside");
+
+        let link_dir = root.join("linked-session");
+        symlink(&outside, &link_dir).expect("create dir symlink");
+        let via_dir = link_dir.join("session.tafseer");
+        assert!(
+            validate_session_path(&root, &via_dir, SESSION_TEXT_EXTENSIONS).is_err(),
+            "directory symlink escaping root was accepted"
+        );
+
+        let outside_file = outside.join("target.tafseer");
+        std::fs::write(&outside_file, b"{}").expect("write outside file");
+        let link_file = root.join("alias.tafseer");
+        symlink(&outside_file, &link_file).expect("create file symlink");
+        assert!(
+            validate_session_path(&root, &link_file, SESSION_TEXT_EXTENSIONS).is_err(),
+            "file symlink escaping root was accepted"
+        );
     }
 
     #[test]

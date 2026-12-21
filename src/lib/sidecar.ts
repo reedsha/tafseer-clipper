@@ -12,7 +12,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useSyncExternalStore } from "react";
 
-import { setSidecarBootPending, setSidecarUrl } from "@/lib/api";
+import { setSidecarBootPending, setSidecarToken, setSidecarUrl } from "@/lib/api";
 import { isTauriRuntime } from "@/lib/media";
 
 export const SIDECAR_STATUS_EVENT = "sidecar://status";
@@ -62,10 +62,13 @@ function asNullableNumber(value: unknown): number | null {
 }
 
 /**
- * Validate and normalize a shell snapshot. Returns `null` for `null` or
- * unrecognized payloads so older shells and mocked Tauri harnesses degrade cleanly.
+ * Validate and normalize a shell snapshot, stripping any secret `token` so it
+ * never lands on `SidecarShellStatus` or exported diagnostics bundles.
  */
-export function normalizeSidecarShellStatus(raw: unknown): SidecarShellStatus | null {
+function extractShellStatus(raw: unknown): {
+  status: SidecarShellStatus;
+  token: string | null;
+} | null {
   if (!isRecord(raw)) return null;
   if (typeof raw.phase !== "string" || !VALID_PHASES.has(raw.phase)) return null;
 
@@ -74,19 +77,27 @@ export function normalizeSidecarShellStatus(raw: unknown): SidecarShellStatus | 
     : [];
 
   return {
-    phase: raw.phase as SidecarShellPhase,
-    url: asNullableString(raw.url),
-    port: asNullableNumber(raw.port),
-    generation: typeof raw.generation === "number" && Number.isFinite(raw.generation) ? raw.generation : 0,
-    executable: asNullableString(raw.executable),
-    executableExists: raw.executableExists === true,
-    startupMs: asNullableNumber(raw.startupMs),
-    exitCode: asNullableNumber(raw.exitCode),
-    error: asNullableString(raw.error),
-    recentOutput,
-    logPath: typeof raw.logPath === "string" ? raw.logPath : "",
-    shellLogPath: typeof raw.shellLogPath === "string" ? raw.shellLogPath : "",
+    status: {
+      phase: raw.phase as SidecarShellPhase,
+      url: asNullableString(raw.url),
+      port: asNullableNumber(raw.port),
+      generation:
+        typeof raw.generation === "number" && Number.isFinite(raw.generation) ? raw.generation : 0,
+      executable: asNullableString(raw.executable),
+      executableExists: raw.executableExists === true,
+      startupMs: asNullableNumber(raw.startupMs),
+      exitCode: asNullableNumber(raw.exitCode),
+      error: asNullableString(raw.error),
+      recentOutput,
+      logPath: typeof raw.logPath === "string" ? raw.logPath : "",
+      shellLogPath: typeof raw.shellLogPath === "string" ? raw.shellLogPath : "",
+    },
+    token: asNullableString(raw.token),
   };
+}
+
+export function normalizeSidecarShellStatus(raw: unknown): SidecarShellStatus | null {
+  return extractShellStatus(raw)?.status ?? null;
 }
 
 let currentStatus: SidecarShellStatus | null = null;
@@ -117,14 +128,45 @@ export function useSidecarShellStatus(): SidecarShellStatus | null {
 }
 
 export function resetSidecarShellStatusForTests(): void {
+  setSidecarToken(null);
   publishStatus(null);
+}
+
+function isFailurePhase(phase: SidecarShellPhase): boolean {
+  return (
+    phase === "missing" ||
+    phase === "spawn_error" ||
+    phase === "exited" ||
+    phase === "timeout"
+  );
 }
 
 /**
  * Apply a normalized shell snapshot to both the subscriber cache and `api.ts`'s
- * runtime URL / boot-pending flags.
+ * runtime URL / token / boot-pending flags. Rejects stale generations and
+ * same-generation regressions back to `"starting"`.
  */
-export function applySidecarShellStatus(next: SidecarShellStatus): SidecarShellStatus {
+export function applySidecarShellStatus(
+  next: SidecarShellStatus,
+  token?: string | null,
+): SidecarShellStatus {
+  if (currentStatus) {
+    if (next.generation < currentStatus.generation) {
+      return currentStatus;
+    }
+    if (
+      next.generation === currentStatus.generation &&
+      currentStatus.phase !== "starting" &&
+      next.phase === "starting"
+    ) {
+      return currentStatus;
+    }
+  }
+  if (isFailurePhase(next.phase)) {
+    setSidecarToken(null);
+  } else if (token !== undefined) {
+    setSidecarToken(token);
+  }
   if (next.phase === "starting") {
     setSidecarUrl(null);
     setSidecarBootPending(true);
@@ -142,12 +184,12 @@ export async function fetchSidecarShellStatus(): Promise<SidecarShellStatus | nu
   if (!isTauriRuntime()) return null;
   try {
     const raw = await invoke<unknown>("sidecar_status");
-    const parsed = normalizeSidecarShellStatus(raw);
-    if (!parsed) {
+    const extracted = extractShellStatus(raw);
+    if (!extracted) {
       setSidecarBootPending(false);
       return null;
     }
-    return applySidecarShellStatus(parsed);
+    return applySidecarShellStatus(extracted.status, extracted.token);
   } catch {
     setSidecarBootPending(false);
     return null;
@@ -158,9 +200,9 @@ export async function restartDesktopSidecar(): Promise<SidecarShellStatus | null
   if (!isTauriRuntime()) return null;
   try {
     const raw = await invoke<unknown>("restart_sidecar");
-    const parsed = normalizeSidecarShellStatus(raw);
-    if (!parsed) return null;
-    return applySidecarShellStatus(parsed);
+    const extracted = extractShellStatus(raw);
+    if (!extracted) return null;
+    return applySidecarShellStatus(extracted.status, extracted.token);
   } catch {
     return null;
   }
@@ -176,14 +218,16 @@ export function startDesktopSidecarSync(
   if (!isTauriRuntime()) return () => {};
 
   let disposed = false;
+  let receivedEvent = false;
   let unlisten: (() => void) | null = null;
 
   void listen<unknown>(SIDECAR_STATUS_EVENT, (event) => {
     if (disposed) return;
-    const parsed = normalizeSidecarShellStatus(event.payload);
-    if (!parsed) return;
-    applySidecarShellStatus(parsed);
-    onStatus(parsed);
+    const extracted = extractShellStatus(event.payload);
+    if (!extracted) return;
+    receivedEvent = true;
+    const applied = applySidecarShellStatus(extracted.status, extracted.token);
+    onStatus(applied);
   })
     .then((dispose) => {
       if (disposed) dispose();
@@ -193,6 +237,7 @@ export function startDesktopSidecarSync(
 
   void fetchSidecarShellStatus().then((status) => {
     if (disposed) return;
+    if (status === null && receivedEvent) return;
     onStatus(status);
   });
 

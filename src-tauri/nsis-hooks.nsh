@@ -10,6 +10,13 @@
 ; the previous ~144 MB executable behind because the new installer no longer
 ; carries a file at that path. It is dead weight and must never be launched, so
 ; remove it after the new files are in place.
+; Clear the previous onedir engine before unpacking the new one so stale DLLs
+; inside `backend\_internal\` cannot survive across upgrades. User data lives
+; outside `$INSTDIR` and is never touched.
+!macro NSIS_HOOK_PREINSTALL
+  RMDir /r "$INSTDIR\backend"
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
   Delete "$INSTDIR\backend.exe"
 !macroend
