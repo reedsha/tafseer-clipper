@@ -1193,4 +1193,38 @@ mod tests {
         assert!(validated_session_dir(root, "a/b").is_err());
         assert!(validated_session_dir(root, "session-1_abc").is_ok());
     }
+
+    #[test]
+    fn csp_allows_runtime_style_injection_for_ui_libraries() {
+        let index_html = include_str!("../../index.html");
+        assert!(
+            !index_html.to_ascii_lowercase().contains("<style"),
+            "index.html must not contain inline <style> tags (Tauri would nonce style-src and break NumberFlow/Sonner/Vaul)"
+        );
+        assert!(
+            index_html.contains("/splash.css"),
+            "index.html should load /splash.css"
+        );
+
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json");
+        let security = &config["app"]["security"];
+        let csp = security["csp"].as_str().expect("app.security.csp must be a string");
+        assert!(
+            csp.contains("style-src 'self' 'unsafe-inline'"),
+            "CSP must allow runtime style injection via style-src 'self' 'unsafe-inline'"
+        );
+
+        let disabled = security["dangerousDisableAssetCspModification"]
+            .as_array()
+            .expect("dangerousDisableAssetCspModification must be a list of directives");
+        assert!(
+            disabled.iter().any(|v| v.as_str() == Some("style-src")),
+            "style-src CSP modification must be disabled so Tauri does not override 'unsafe-inline' with a nonce"
+        );
+        assert!(
+            !disabled.iter().any(|v| v.as_str() == Some("script-src")),
+            "script-src CSP modification must stay enabled"
+        );
+    }
 }
