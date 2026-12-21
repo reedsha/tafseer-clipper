@@ -175,16 +175,17 @@ def merge_decision_provider(
     endpoint_style = config.decision_endpoint_style()
 
     if override is not None:
-        base_url = override.base_url or base_url
+        base_url = (override.base_url or "").strip() or base_url
         if override.api_key is not None:
             api_key = override.api_key
         model = (override.model or "").strip() or model
         timeout = override.timeout or timeout
         endpoint_style = override.endpoint_style or endpoint_style
 
+    base_url = base_url.strip()
     if not model:
         return None
-    if not base_url.strip():
+    if not base_url:
         return None
 
     endpoint_url = ""
@@ -384,7 +385,24 @@ def _chat_completions_user_content(state: Any, questions: dict[str, Question]) -
         return str(state)
 
 
+def _sanitize_endpoint_for_error(endpoint: str) -> str:
+    """Strip userinfo and query strings before surfacing a URL in errors."""
+    try:
+        from urllib.parse import urlsplit, urlunsplit
+
+        parts = urlsplit(endpoint)
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parts.port}" if parts.port else host
+        return urlunsplit((parts.scheme, netloc, parts.path, "", "")) if host else endpoint
+    except Exception:
+        return endpoint.split("?", 1)[0]
+
+
 def _as_number(value: Any, *, field_name: str) -> float:
+    if isinstance(value, bool):
+        raise DecisionError(f"Decision answer '{field_name}' is not a number.")
     try:
         number = float(value)
     except (TypeError, ValueError) as exc:
@@ -459,18 +477,15 @@ def _parse_answer(name: str, question: Question, entry: Any) -> Answer:
                 f"Choice answer '{name}' returned a label absent from its probabilities."
             )
         if probabilities:
-            implied_confidence = max(probabilities.values())
+            implied_confidence = probabilities[choice]
     elif expected == "noul":
         raw_noul = entry.get("noul")
         if raw_noul is None and "probability" in entry:
             raw_noul = entry.get("probability")
         if isinstance(raw_noul, bool):
             noul = raw_noul
-            implied_confidence = 1.0
-            probabilities = probabilities or {
-                "true": 1.0 if raw_noul else 0.0,
-                "false": 0.0 if raw_noul else 1.0,
-            }
+            implied_confidence = None
+            probabilities = probabilities or {}
         elif isinstance(raw_noul, (int, float)):
             # The System One contract: the probability that the answer is true.
             probability = _as_unit_float(raw_noul, field_name=f"{name}.noul")
@@ -482,7 +497,7 @@ def _parse_answer(name: str, question: Question, entry: Any) -> Answer:
             }
         elif isinstance(raw_noul, str) and raw_noul.strip().lower() in {"true", "false"}:
             noul = raw_noul.strip().lower() == "true"
-            implied_confidence = 1.0
+            implied_confidence = None
         else:
             raise DecisionError(
                 f"noul answer '{name}' is missing a probability or boolean 'noul'."
@@ -567,8 +582,16 @@ def _parse_decisions_answer(name: str, question: Question, entry: Any) -> Answer
     """Validate one answer from the ``/v1/decisions`` list shape."""
     if not isinstance(entry, dict):
         raise DecisionError(f"Decision answer '{name}' is missing or malformed.")
-    if str(entry.get("type") or "").strip().lower() == "refusal":
+    declared = str(entry.get("type") or "").strip().lower()
+    if declared == "refusal":
         raise DecisionError(f"The decision model declined to answer '{name}'.")
+    if declared:
+        expected_declared = "predicate" if question.type == "noul" else question.type
+        accepted = {expected_declared, question.type}
+        if declared not in accepted:
+            raise DecisionError(
+                f"Decision answer '{name}' has type '{declared}', expected '{expected_declared}'."
+            )
 
     probabilities, legend = _decision_probabilities(entry.get("probabilities"))
     if not legend and isinstance(question.criteria, list):
@@ -594,7 +617,7 @@ def _parse_decisions_answer(name: str, question: Question, entry: Any) -> Answer
                 f"Choice answer '{name}' returned a label absent from its probabilities."
             )
         if probabilities:
-            implied_confidence = max(probabilities.values())
+            implied_confidence = probabilities[choice]
     elif question.type == "noul":
         probability = _as_unit_float(
             entry.get("probability"), field_name=f"{name}.probability"
@@ -669,12 +692,10 @@ def _parse_decisions_answers(
             unnamed.append(entry)
     answers: dict[str, Answer] = {}
     remaining = iter(unnamed)
-    for index, (name, question) in enumerate(questions.items()):
+    for name, question in questions.items():
         entry = by_name.get(name)
         if entry is None:
             entry = next(remaining, None)
-        if entry is None and index < len(entries):
-            entry = entries[index]
         if entry is None:
             raise DecisionError(f"Decision answer '{name}' is missing.")
         answers[name] = _parse_decisions_answer(name, question, entry)
@@ -745,15 +766,20 @@ async def _detect_format_with_probe(
     provider: DecisionProviderConfig,
     *,
     transport: httpx.AsyncBaseTransport | None = None,
+    cancel_event: Any | None = None,
+    bypass_cache: bool = False,
 ) -> tuple[str, Answer | None]:
     """Measure which wire shape answers, returning the probe answer when newly measured."""
     key = (provider.endpoint_url or provider.base_url.rstrip("/"), provider.model)
-    with _detected_lock:
-        cached = _detected_formats.get(key)
-    if cached:
-        return cached, None
+    if not bypass_cache:
+        with _detected_lock:
+            cached = _detected_formats.get(key)
+        if cached:
+            return cached, None
     reasons: list[str] = []
-    for candidate in (DECISIONS, SYSTEMONE, CHAT_COMPLETIONS):
+    # Auto-detection sticks strictly to the two contracted decision wire shapes
+    # (AGENTS.md §3). `chat_completions` remains reachable only when explicitly selected.
+    for candidate in (DECISIONS, SYSTEMONE):
         try:
             answers = await _ask(
                 provider,
@@ -761,6 +787,7 @@ async def _detect_format_with_probe(
                 _probe_questions(),
                 candidate,
                 transport=transport,
+                cancel_event=cancel_event,
             )
         except DecisionError as exc:
             reasons.append(f"{candidate}: {exc}")
@@ -778,14 +805,17 @@ async def detect_format(
     provider: DecisionProviderConfig,
     *,
     transport: httpx.AsyncBaseTransport | None = None,
+    cancel_event: Any | None = None,
 ) -> str:
     """Measure which wire shape a service answers, then remember it.
 
     The probe question is sent in one format at a time - ``decisions`` first
-    (the forward-looking OpenAI shape), then ``systemone``, then ``chat_completions`` -
-    and the first parseable answer wins.
+    (the forward-looking OpenAI shape), then ``systemone`` - and the first
+    parseable answer wins.
     """
-    fmt, _answer = await _detect_format_with_probe(provider, transport=transport)
+    fmt, _answer = await _detect_format_with_probe(
+        provider, transport=transport, cancel_event=cancel_event
+    )
     return fmt
 
 
@@ -808,16 +838,26 @@ async def decide(
     if not questions:
         raise DecisionError("At least one decision question is required.")
     fmt = normalize_wire_format(wire_format or provider.wire_format)
-    if fmt == AUTO_FORMAT:
-        fmt = await detect_format(provider, transport=transport)
-    return await _ask(
-        provider,
-        state,
-        questions,
-        fmt,
-        transport=transport,
-        cancel_event=cancel_event,
-    )
+    auto_selected = fmt == AUTO_FORMAT
+    if auto_selected:
+        fmt = await detect_format(
+            provider, transport=transport, cancel_event=cancel_event
+        )
+    try:
+        return await _ask(
+            provider,
+            state,
+            questions,
+            fmt,
+            transport=transport,
+            cancel_event=cancel_event,
+        )
+    except DecisionError as exc:
+        if auto_selected and "(404)" in str(exc):
+            key = (provider.endpoint_url or provider.base_url.rstrip("/"), provider.model)
+            with _detected_lock:
+                _detected_formats.pop(key, None)
+        raise
 
 
 def _transport_message(
@@ -828,12 +868,13 @@ def _transport_message(
     ``httpx.ReadTimeout`` carries an empty message, so ``{exc}`` used to leave
     the user with a sentence that simply stopped after the colon.
     """
+    safe_endpoint = _sanitize_endpoint_for_error(endpoint)
     if isinstance(exc, httpx.TimeoutException):
         return (
             f"The decision model did not answer within {provider.timeout:g} "
-            f"seconds at {endpoint}. Choose a faster model in Settings."
+            f"seconds at {safe_endpoint}. Choose a faster model in Settings."
         )
-    return f"The decision request failed ({type(exc).__name__}) at {endpoint}."
+    return f"The decision request failed ({type(exc).__name__}) at {safe_endpoint}."
 
 
 async def _ask(
@@ -866,6 +907,7 @@ async def _ask(
     elif wire_format == CHAT_COMPLETIONS:
         payload = {
             "model": provider.model,
+            "temperature": 0,
             "messages": [
                 {"role": "system", "content": _chat_completions_system_prompt(questions)},
                 {"role": "user", "content": _chat_completions_user_content(state, questions)},
@@ -919,11 +961,12 @@ async def _ask(
     except httpx.HTTPError as exc:
         raise DecisionError(_transport_message(provider, endpoint, exc)) from exc
 
+    safe_endpoint = _sanitize_endpoint_for_error(endpoint)
     if response is None:
-        raise DecisionError(f"Could not reach the decision model at {endpoint}.")
+        raise DecisionError(f"Could not reach the decision model at {safe_endpoint}.")
     if response.status_code == 404:
         raise DecisionError(
-            f"{endpoint} does not exist (404). This service may use the other "
+            f"{safe_endpoint} does not exist (404). This service may use the other "
             "decision format, or the address is wrong - press Test in Settings "
             "to detect it."
         )
@@ -989,7 +1032,7 @@ async def probe(
     fmt = normalize_wire_format(provider.wire_format)
     if fmt == AUTO_FORMAT:
         fmt, detected_answer = await _detect_format_with_probe(
-            provider, transport=transport
+            provider, transport=transport, bypass_cache=True
         )
         if detected_answer is not None:
             return fmt, detected_answer

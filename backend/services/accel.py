@@ -71,36 +71,34 @@ def activate_runtime_dirs() -> list[str]:
     with _probe_lock:
         if resolved in _registered_dirs:
             return [resolved]
-    if not directory.is_dir():
-        with _probe_lock:
+        if not directory.is_dir():
             first_time = resolved not in _missing_dirs
             _missing_dirs.add(resolved)
-        if first_time:
-            logger.warning(
-                "GPU acceleration pack directory does not exist: %s", resolved
-            )
-        return []
+        else:
+            first_time = False
+            if sys.platform == "win32":
+                try:
+                    handle = os.add_dll_directory(resolved)  # type: ignore[attr-defined]
+                    _dll_handles.append(handle)
+                except (AttributeError, OSError) as exc:  # pragma: no cover - Windows-only
+                    logger.warning(
+                        "Could not register %s for DLL loading: %s", resolved, exc
+                    )
 
-    if sys.platform == "win32":
-        try:
-            handle = os.add_dll_directory(resolved)  # type: ignore[attr-defined]
-            with _probe_lock:
-                _dll_handles.append(handle)
-        except (AttributeError, OSError) as exc:  # pragma: no cover - Windows-only
-            logger.warning(
-                "Could not register %s for DLL loading: %s", resolved, exc
-            )
+            current_path = os.environ.get("PATH", "")
+            entries = current_path.split(os.pathsep) if current_path else []
+            if resolved not in entries:
+                os.environ["PATH"] = os.pathsep.join([resolved, *entries])
 
-    current_path = os.environ.get("PATH", "")
-    entries = current_path.split(os.pathsep) if current_path else []
-    if resolved not in entries:
-        os.environ["PATH"] = os.pathsep.join([resolved, *entries])
-
-    with _probe_lock:
-        _registered_dirs.add(resolved)
-        _missing_dirs.discard(resolved)
-    logger.info("Registered GPU acceleration runtime directory: %s", resolved)
-    return [resolved]
+            _registered_dirs.add(resolved)
+            _missing_dirs.discard(resolved)
+            logger.info("Registered GPU acceleration runtime directory: %s", resolved)
+            return [resolved]
+    if first_time:
+        logger.warning(
+            "GPU acceleration pack directory does not exist: %s", resolved
+        )
+    return []
 
 
 # --------------------------------------------------------------------------- #
@@ -236,16 +234,14 @@ def _load_cuda_compute_libraries() -> bool:
 
     targets: list[str] = []
     directory = config.accel_dir()
-    if directory is not None and directory.is_dir():
-        for stem in ("cublas64", "cudnn64"):
+    defaults = {"cublas64": "cublas64_12.dll", "cudnn64": "cudnn64_9.dll"}
+    for stem, fallback_name in defaults.items():
+        found: str | None = None
+        if directory is not None and directory.is_dir():
             matches = sorted(directory.glob(f"{stem}*.dll"))
             if matches:
-                targets.append(str(matches[0]))
-    if not targets:
-        # No pack installed: the libraries would have to come from a system-wide
-        # CUDA install, so ask the loader for them by name. A missing one raises
-        # OSError and the GPU path is reported unavailable.
-        targets = ["cublas64_12.dll", "cudnn64_9.dll"]
+                found = str(matches[0])
+        targets.append(found or fallback_name)
 
     for target in targets:
         try:
@@ -301,7 +297,8 @@ def acceleration_report() -> dict[str, Any]:
     gpu = nvidia_gpu_info()
     runtime = cuda_runtime_ready()
     gpu_detected = gpu is not None
-    pack_installed = bool(config.accel_dir())
+    accel_dir = config.accel_dir()
+    pack_installed = bool(accel_dir and accel_dir.is_dir())
     transcription_gpu = gpu_detected and runtime
     encoding = _encoding_probe()
 

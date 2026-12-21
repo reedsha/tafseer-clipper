@@ -12,6 +12,7 @@ so the editor can restore it.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import re
@@ -22,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from services import quran, transcriber
-from services.cancel import raise_if_cancelled
+from services.cancel import JobCancelled, raise_if_cancelled
 
 logger = logging.getLogger("tafseer.recitation")
 
@@ -163,12 +164,15 @@ def split_mixed_segment(
         next_t = end if idx == len(pieces) - 1 else min(end, cursor + dur * (w / total_w))
         if next_t <= cursor:
             next_t = min(end, cursor + 0.01)
+        piece_end = round(min(end, max(next_t, cursor + 0.01)), 3)
+        if piece_end < round(cursor, 3):
+            piece_end = round(cursor, 3)
         if is_ar:
             out.append(
                 transcriber.Segment(
                     id=-1,
                     start=round(cursor, 3),
-                    end=round(max(next_t, cursor + 0.01), 3),
+                    end=piece_end,
                     text=text,
                     language="ar",
                     sentence_id=None,
@@ -184,7 +188,7 @@ def split_mixed_segment(
                 transcriber.Segment(
                     id=-1,
                     start=round(cursor, 3),
-                    end=round(max(next_t, cursor + 0.01), 3),
+                    end=piece_end,
                     text=text,
                     language=segment.language if segment.language != "ar" else "th",
                     sentence_id=segment.sentence_id,
@@ -287,7 +291,12 @@ def _replacements_for_span(
         if auto:
             reference = q_span.reference
             translation = _resolve_span_translation(q_span)
-            confidence = max(confidence, q_span.score_orthographic)
+            score_val = (
+                q_span.score_phonetic
+                if q_span.tier == "rescue"
+                else q_span.score_orthographic
+            )
+            confidence = max(confidence, score_val)
             source = "quran"
             if has_thai_outside(text, q_span):
                 leading, canonical, trailing = split_mixed_slice(text, q_span)
@@ -313,7 +322,7 @@ def _replacements_for_span(
         confidence = max(confidence, q_span.score_orthographic)
         source = "recitation"
 
-    language = "th" if _THAI_CHAR.search(text) else "ar"
+    language = "ar" if _arabic_ratio(text) >= _MIN_ARABIC_RATIO else "th"
     return [
         transcriber.Segment(
             id=-1,
@@ -363,10 +372,12 @@ async def recover_arabic(
     if not segments or not spans:
         return segments
     ordered = sorted(segments, key=lambda segment: segment.start)
-    replacements: list[transcriber.Segment] = []
-    fragments: list[transcriber.Segment] = []
-    removed_ids: set[int] = set()
+    working = list(ordered)
+    any_replaced = False
     slices: list[Path] = []
+    # Temporary negative ids keep newly created split fragments uniquely addressable
+    # across subsequent spans targeting the same original long segment.
+    next_temp_id = -1
 
     try:
         for span in sorted(spans, key=lambda item: float(item.get("start", 0.0))):
@@ -377,15 +388,17 @@ async def recover_arabic(
                 continue
             # Temporal interval overlap with independent leading & trailing boundary splitting.
             removed: list[transcriber.Segment] = []
+            removed_keys: set[int] = set()
             split_segments: list[transcriber.Segment] = []
-            for segment in ordered:
-                if segment.id in removed_ids:
+            for segment in working:
+                if segment.language == "ar" and segment.source == "quran":
                     continue
                 overlap = max(0.0, min(segment.end, end) - max(segment.start, start))
                 if overlap <= 0.15:
                     continue
                 seg_dur = max(1e-6, segment.end - segment.start)
                 removed.append(segment)
+                removed_keys.add(id(segment))
                 if segment.start < start - 0.2 and segment.end > start:
                     lead_words: list[transcriber.WordTiming] = []
                     if segment.words:
@@ -407,7 +420,7 @@ async def recover_arabic(
                     if lead_text:
                         split_segments.append(
                             transcriber.Segment(
-                                id=segment.id,
+                                id=next_temp_id,
                                 start=segment.start,
                                 end=start,
                                 text=lead_text,
@@ -421,6 +434,7 @@ async def recover_arabic(
                                 words=lead_words or None,
                             )
                         )
+                        next_temp_id -= 1
                 if segment.end > end + 0.2 and segment.start < end:
                     trail_words: list[transcriber.WordTiming] = []
                     if segment.words:
@@ -442,7 +456,7 @@ async def recover_arabic(
                     if trail_text:
                         split_segments.append(
                             transcriber.Segment(
-                                id=segment.id,
+                                id=next_temp_id,
                                 start=end,
                                 end=segment.end,
                                 text=trail_text,
@@ -456,6 +470,7 @@ async def recover_arabic(
                                 words=trail_words or None,
                             )
                         )
+                        next_temp_id -= 1
             if not removed:
                 continue
             slice_start = max(0.0, start - RECITATION_PAD_SECONDS)
@@ -463,16 +478,21 @@ async def recover_arabic(
             target = wav_path.with_name(f"{wav_path.stem}-ar-{len(slices)}.wav")
             slices.append(target)
             try:
-                slice_wav(wav_path, slice_start, slice_end, target)
+                await asyncio.to_thread(slice_wav, wav_path, slice_start, slice_end, target)
                 result = await transcribe_span(target)
+            except JobCancelled:
+                raise
             except Exception as exc:  # noqa: BLE001 - a bad span must not fail Step 1
                 logger.warning("Arabic recovery span %.1f-%.1f failed: %s", start, end, exc)
                 continue
             text = " ".join(
                 segment.text.strip() for segment in result.segments if segment.text.strip()
             )
-            span_replacements = _replacements_for_span(
-                span=span, removed=removed, arabic_text=text
+            span_replacements = await asyncio.to_thread(
+                _replacements_for_span,
+                span=span,
+                removed=removed,
+                arabic_text=text,
             )
             if not span_replacements:
                 logger.info(
@@ -481,22 +501,22 @@ async def recover_arabic(
                     end,
                 )
                 continue
-            replacements.extend(span_replacements)
-            removed_ids.update(segment.id for segment in removed)
-            fragments.extend(split_segments)
+            any_replaced = True
+            working = [
+                segment for segment in working if id(segment) not in removed_keys
+            ]
+            working.extend(split_segments)
+            working.extend(span_replacements)
+            working.sort(key=lambda segment: (segment.start, segment.end))
     finally:
         for path in slices:
             with contextlib.suppress(OSError):
                 path.unlink(missing_ok=True)
 
-    if not replacements:
+    if not any_replaced:
         return ordered
 
-    merged: list[transcriber.Segment] = [
-        segment for segment in ordered if segment.id not in removed_ids
-    ]
-    merged.extend(fragments)
-    merged.extend(replacements)
+    merged: list[transcriber.Segment] = working
     merged.sort(key=lambda segment: (segment.start, segment.end))
     for index, segment in enumerate(merged):
         segment.id = index

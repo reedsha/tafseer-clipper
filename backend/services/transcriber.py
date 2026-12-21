@@ -29,11 +29,12 @@ import threading
 import time
 import wave
 from array import array
+from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from starlette.concurrency import run_in_threadpool
@@ -264,17 +265,73 @@ def nvidia_vram_mb() -> int:
     return int(info["vram_mb"]) if info else 0
 
 
+_active_ffmpeg_lock = threading.Lock()
+_active_ffmpeg_procs: set[subprocess.Popen[str]] = set()
+
+
+def _register_ffmpeg_proc(proc: subprocess.Popen[str]) -> None:
+    with _active_ffmpeg_lock:
+        _active_ffmpeg_procs.add(proc)
+
+
+def _unregister_ffmpeg_proc(proc: subprocess.Popen[str]) -> None:
+    with _active_ffmpeg_lock:
+        _active_ffmpeg_procs.discard(proc)
+
+
+def terminate_active_processes() -> int:
+    """Terminate any in-flight transcription FFmpeg child processes."""
+    with _active_ffmpeg_lock:
+        procs = list(_active_ffmpeg_procs)
+        _active_ffmpeg_procs.clear()
+    killed = 0
+    for proc in procs:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+                killed += 1
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=2)
+    return killed
+
+
+def _drain_pipe(pipe: Any, tail: deque[str]) -> None:
+    try:
+        for line in pipe:
+            stripped = line.strip()
+            if stripped:
+                tail.append(stripped)
+    except Exception:
+        pass
+    finally:
+        with contextlib.suppress(Exception):
+            pipe.close()
+
+
+def _sanitize_url_for_error(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parts.port}" if parts.port else host
+        return urlunsplit((parts.scheme, netloc, parts.path, "", "")) if host else url
+    except Exception:
+        return url.split("?", 1)[0]
+
+
 def resolve_device(requested: str) -> str:
     """Map the request's device preference onto a usable CTranslate2 device.
 
-    ``auto`` picks CUDA only when the optional CUDA runtime is actually
-    loadable, so a machine without the GPU acceleration pack never pays for a
-    doomed CUDA load.  An explicit ``cuda`` request without a usable runtime is
-    a user-fixable error.
+    ``auto`` picks CUDA only when a GPU is present and the optional CUDA
+    runtime is actually loadable, so a machine without a GPU or acceleration
+    pack never pays for a doomed CUDA load.  An explicit ``cuda`` request
+    without a usable runtime is a user-fixable error.
     """
     if requested == "cpu":
         return "cpu"
     runtime_ready = accel.cuda_runtime_ready()
+    gpu_present = accel.nvidia_gpu_info() is not None or cuda_device_count() > 0
     if requested == "cuda":
         if not runtime_ready:
             raise TranscriptionError(
@@ -282,13 +339,18 @@ def resolve_device(requested: str) -> str:
                 "Settings (one-time download) or switch to Cloud STT."
             )
         return "cuda"
-    return "cuda" if runtime_ready else "cpu"
+    return "cuda" if (runtime_ready and gpu_present) else "cpu"
 
 
 def resolve_compute_type(device: str, requested: str | None) -> str:
     """Normalise the compute type for the device actually being used."""
     compute_type = (requested or "").strip() or "int8"
-    if device != "cuda" and compute_type in {"float16", "bfloat16"}:
+    if device != "cuda" and compute_type in {
+        "float16",
+        "bfloat16",
+        "int8_float16",
+        "int8_bfloat16",
+    }:
         # The CPU backend does not support half precision; int8/float32 are fine.
         # Downgrade silently so a GPU-oriented setting still runs on the CPU.
         return "int8"
@@ -360,8 +422,15 @@ def extract_audio(
     except OSError as exc:
         raise TranscriptionError(f"Could not start FFmpeg: {exc}") from exc
 
-    stderr_text = ""
+    stderr_tail: deque[str] = deque(maxlen=64)
+    reader: threading.Thread | None = None
+    _register_ffmpeg_proc(proc)
     try:
+        if proc.stderr is not None:
+            reader = threading.Thread(
+                target=_drain_pipe, args=(proc.stderr, stderr_tail), daemon=True
+            )
+            reader.start()
         while True:
             ret = proc.poll()
             if ret is not None:
@@ -382,16 +451,21 @@ def extract_audio(
                     "the lecture may be corrupt or the file is on a stalled drive."
                 )
             time.sleep(0.05)
-        if proc.stderr is not None:
-            stderr_text = proc.stderr.read()
     finally:
+        _unregister_ffmpeg_proc(proc)
         if proc.poll() is None:
-            proc.kill()
+            with contextlib.suppress(OSError):
+                proc.kill()
             with contextlib.suppress(Exception):
                 proc.wait(timeout=2)
+        if reader is not None:
+            reader.join(timeout=2)
+        elif proc.stderr is not None:
+            with contextlib.suppress(Exception):
+                proc.stderr.close()
 
     if proc.returncode != 0 or not target.is_file():
-        detail = (stderr_text or "").strip().splitlines()
+        detail = list(stderr_tail)
         raise TranscriptionError(
             "FFmpeg failed to extract audio: "
             + (" | ".join(detail[-3:]) if detail else "unknown error")
@@ -442,11 +516,13 @@ def compute_waveform_peaks(
                 duration = total_frames / frame_rate if frame_rate > 0 else 0.0
                 points = waveform_peak_target(duration)
             buckets = max(1, min(int(points), total_frames))
-            frames_per_bucket = max(1, math.ceil(total_frames / buckets))
             peaks: list[float] = []
-            remaining = total_frames
-            while remaining > 0:
-                count = min(frames_per_bucket, remaining)
+            cursor = 0
+            for idx in range(buckets):
+                next_pos = (idx + 1) * total_frames // buckets
+                count = next_pos - cursor
+                if count <= 0:
+                    continue
                 data = handle.readframes(count)
                 if not data:
                     break
@@ -459,7 +535,7 @@ def compute_waveform_peaks(
                 else:
                     peak = 0
                 peaks.append(min(1.0, round(peak / 32768.0, 4)))
-                remaining -= count
+                cursor = next_pos
     except (OSError, EOFError, wave.Error) as exc:
         logger.warning("Could not compute waveform peaks for %s: %s", target, exc)
         return []
@@ -472,15 +548,17 @@ def compute_waveform_peaks(
 def apply_glossary(text: str, glossary: dict[str, str] | None) -> str:
     """Apply the Thai-Arabic spelling Find & Replace table to a segment.
 
-    Longer source strings are replaced first so ``อัลลอฮฺ`` wins over ``อัล``.
+    Single-pass alternation regex (longest key first) ensures ``อัลลอฮฺ`` wins
+    over ``อัล`` and prevents later rules from rewriting earlier replacements.
     """
     if not text or not glossary:
         return text
-    for source in sorted(glossary, key=len, reverse=True):
-        replacement = glossary[source]
-        if source:
-            text = text.replace(source, replacement)
-    return " ".join(text.split())
+    keys = [source for source in sorted(glossary, key=len, reverse=True) if source]
+    if not keys:
+        return text
+    pattern = re.compile("|".join(re.escape(key) for key in keys))
+    replaced = pattern.sub(lambda match: glossary[match.group(0)], text)
+    return " ".join(replaced.split())
 
 
 def apply_glossary_to_segments(
@@ -717,14 +795,79 @@ class WhisperTranscriber:
         cancel_event: threading.Event | None = None,
         on_progress: Callable[[float, str], None] | None = None,
     ) -> TranscriptionResult:
+        def _transcribe_and_collect(active_model: Any) -> TranscriptionResult:
+            segments_iter, info = self._run_transcribe(
+                active_model, audio_path, initial_prompt, language, vad_filter
+            )
+            raw: list[Segment] = []
+            est_duration = float(getattr(info, "duration", 0.0) or 0.0)
+            last_progress_at = 0.0
+            last_progress_ratio = -1.0
+            for index, item in enumerate(segments_iter):
+                raise_if_cancelled(cancel_event)
+                text = (item.text or "").strip()
+                if not text:
+                    continue
+                start_sec = float(item.start)
+                end_sec = float(item.end)
+                words = _normalize_segment_words(
+                    getattr(item, "words", None),
+                    seg_start=start_sec,
+                    seg_end=end_sec,
+                )
+                raw.append(
+                    Segment(
+                        id=index,
+                        start=start_sec,
+                        end=end_sec,
+                        text=text,
+                        language=getattr(info, "language", None),
+                        words=words,
+                    )
+                )
+                if on_progress is not None:
+                    now = time.monotonic()
+                    if est_duration > 0:
+                        ratio = min(0.99, max(0.0, end_sec / est_duration))
+                        if now - last_progress_at >= 0.5 or ratio >= last_progress_ratio + 0.02:
+                            last_progress_at = now
+                            last_progress_ratio = ratio
+                            _safe_progress(
+                                on_progress,
+                                ratio,
+                                f"Transcribing speech ({int(round(ratio * 100))}%)…",
+                            )
+                    elif now - last_progress_at >= 0.5:
+                        last_progress_at = now
+                        _safe_progress(
+                            on_progress,
+                            0.0,
+                            f"Transcribing speech ({len(raw)} segments)…",
+                        )
+
+            segments = apply_glossary_to_segments(raw, glossary)
+            duration = float(getattr(info, "duration", 0.0) or 0.0)
+            if duration <= 0 and segments:
+                duration = max(segment.end for segment in segments)
+            return TranscriptionResult(
+                segments=segments,
+                duration=duration,
+                language=getattr(info, "language", None),
+                language_probability=getattr(info, "language_probability", None),
+                model=self.model_size,
+                device=self._device,
+                compute_type=self._compute_type,
+                vram_unloaded=False,
+            )
+
         with self._lock:
             model = self._ensure_model()
-
+            unloaded = False
             try:
                 try:
-                    segments_iter, info = self._run_transcribe(
-                        model, audio_path, initial_prompt, language, vad_filter
-                    )
+                    result = _transcribe_and_collect(model)
+                except JobCancelled:
+                    raise
                 except Exception as exc:
                     if self._device != "cuda":
                         raise TranscriptionError(
@@ -759,77 +902,21 @@ class WhisperTranscriber:
                     self._model = model
                     self._device = "cpu"
                     self._compute_type = cpu_compute_type
-                    segments_iter, info = self._run_transcribe(
-                        model, audio_path, initial_prompt, language, vad_filter
-                    )
-
-                raw: list[Segment] = []
-                est_duration = float(getattr(info, "duration", 0.0) or 0.0)
-                last_progress_at = 0.0
-                last_progress_ratio = -1.0
-                for index, item in enumerate(segments_iter):
-                    raise_if_cancelled(cancel_event)
-                    text = (item.text or "").strip()
-                    if not text:
-                        continue
-                    start_sec = float(item.start)
-                    end_sec = float(item.end)
-                    words = _normalize_segment_words(
-                        getattr(item, "words", None),
-                        seg_start=start_sec,
-                        seg_end=end_sec,
-                    )
-                    raw.append(
-                        Segment(
-                            id=index,
-                            start=start_sec,
-                            end=end_sec,
-                            text=text,
-                            language=getattr(info, "language", None),
-                            words=words,
-                        )
-                    )
-                    if on_progress is not None:
-                        now = time.monotonic()
-                        if est_duration > 0:
-                            ratio = min(0.99, max(0.0, end_sec / est_duration))
-                            if now - last_progress_at >= 0.5 or ratio >= last_progress_ratio + 0.02:
-                                last_progress_at = now
-                                last_progress_ratio = ratio
-                                _safe_progress(
-                                    on_progress,
-                                    ratio,
-                                    f"Transcribing speech ({int(round(ratio * 100))}%)…",
-                                )
-                        elif now - last_progress_at >= 0.5:
-                            last_progress_at = now
-                            _safe_progress(
-                                on_progress,
-                                0.0,
-                                f"Transcribing speech ({len(raw)} segments)…",
-                            )
-
-                segments = apply_glossary_to_segments(raw, glossary)
-                duration = float(getattr(info, "duration", 0.0) or 0.0)
-                if duration <= 0 and segments:
-                    duration = max(segment.end for segment in segments)
-                language_detected = getattr(info, "language", None)
-                language_probability = getattr(info, "language_probability", None)
+                    try:
+                        result = _transcribe_and_collect(model)
+                    except JobCancelled:
+                        raise
+                    except Exception as cpu_run_exc:
+                        raise TranscriptionError(
+                            f"Transcription failed on cpu/{cpu_compute_type} "
+                            f"after GPU fallback: {cpu_run_exc}"
+                        ) from cpu_run_exc
             finally:
                 del model
-
-            unloaded = self.unload() if auto_unload else False
-
-            return TranscriptionResult(
-                segments=segments,
-                duration=duration,
-                language=language_detected,
-                language_probability=language_probability,
-                device=self._device,
-                compute_type=self._compute_type,
-                model=self.model_size,
-                vram_unloaded=unloaded,
-            )
+                if auto_unload:
+                    unloaded = self.unload()
+            result.vram_unloaded = unloaded
+            return result
 
     @staticmethod
     def _run_transcribe(
@@ -977,7 +1064,7 @@ def _split_wav_for_upload(
                 _CloudChunk(offset=0.0, duration=0.0, path=path, temporary=False)
             ], []
         frames_per_chunk = min(
-            max(1, budget // bytes_per_frame),
+            max(1, max(1, budget - 44) // bytes_per_frame),
             rate * CLOUD_STT_MAX_CHUNK_SECONDS,
         )
         chunks: list[_CloudChunk] = []
@@ -1080,10 +1167,19 @@ CLOUD_STT_COMPRESS_MIN_BYTES = 2 * 1024 * 1024
 CLOUD_STT_OVERLAP_SECONDS = 1.5
 
 
-def _detect_silences(ffmpeg: str, path: Path) -> list[float]:
+def _detect_silences(
+    ffmpeg: str,
+    path: Path,
+    *,
+    duration: float = 0.0,
+    cancel_event: threading.Event | None = None,
+) -> list[float]:
     """Return sorted silence midpoints (seconds) to guide cloud chunk splits."""
+    raise_if_cancelled(cancel_event)
+    timeout = min(300.0, max(60.0, duration / 10.0))
+    deadline = time.monotonic() + timeout
     try:
-        completed = subprocess.run(
+        proc = subprocess.Popen(
             [
                 ffmpeg,
                 "-nostdin",
@@ -1096,18 +1192,53 @@ def _detect_silences(ffmpeg: str, path: Path) -> list[float]:
                 "null",
                 "-",
             ],
-            capture_output=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
             errors="replace",
-            timeout=20,
-            check=False,
             creationflags=CREATE_NO_WINDOW,
         )
-    except (OSError, subprocess.SubprocessError):
+    except OSError:
         return []
+    stderr_lines: deque[str] = deque(maxlen=4096)
+    reader: threading.Thread | None = None
+    _register_ffmpeg_proc(proc)
+    try:
+        if proc.stderr is not None:
+            reader = threading.Thread(
+                target=_drain_pipe, args=(proc.stderr, stderr_lines), daemon=True
+            )
+            reader.start()
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=2)
+                raise JobCancelled("The client disconnected; silence detection cancelled.")
+            if time.monotonic() > deadline:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=2)
+                return []
+            time.sleep(0.05)
+    finally:
+        _unregister_ffmpeg_proc(proc)
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=2)
+        if reader is not None:
+            reader.join(timeout=2)
+        elif proc.stderr is not None:
+            with contextlib.suppress(Exception):
+                proc.stderr.close()
+
     midpoints: list[float] = []
     pending_start: float | None = None
-    for line in (completed.stderr or "").splitlines():
+    for line in stderr_lines:
         if "silence_start:" in line:
             match = _SILENCE_TIME_RE.search(line)
             if match:
@@ -1152,23 +1283,42 @@ def _encode_mp3_slice(
         return False
 
     deadline = time.monotonic() + 120.0
+    stderr_tail: deque[str] = deque(maxlen=64)
+    reader: threading.Thread | None = None
+    _register_ffmpeg_proc(proc)
     try:
+        if proc.stderr is not None:
+            reader = threading.Thread(
+                target=_drain_pipe, args=(proc.stderr, stderr_tail), daemon=True
+            )
+            reader.start()
         while proc.poll() is None:
             if cancel_event is not None and cancel_event.is_set():
-                proc.kill()
+                with contextlib.suppress(OSError):
+                    proc.kill()
                 with contextlib.suppress(Exception):
                     proc.wait(timeout=2)
                 raise JobCancelled("The client disconnected; cloud audio encoding cancelled.")
             if time.monotonic() > deadline:
-                proc.kill()
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=2)
                 return False
             time.sleep(0.05)
-        if proc.stderr is not None:
-            proc.stderr.read()
         return proc.returncode == 0 and out_mp3.is_file() and out_mp3.stat().st_size > 0
     finally:
+        _unregister_ffmpeg_proc(proc)
         if proc.poll() is None:
-            proc.kill()
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=2)
+        if reader is not None:
+            reader.join(timeout=2)
+        elif proc.stderr is not None:
+            with contextlib.suppress(Exception):
+                proc.stderr.close()
 
 
 def _prepare_cloud_upload(
@@ -1205,7 +1355,13 @@ def _prepare_cloud_upload(
             max_chunk_sec = max(
                 60.0, min(float(CLOUD_STT_MAX_CHUNK_SECONDS), (budget * 0.8) / 6_000.0)
             )
-            silences = _detect_silences(ffmpeg, path) if duration > max_chunk_sec else []
+            silences = (
+                _detect_silences(
+                    ffmpeg, path, duration=duration, cancel_event=cancel_event
+                )
+                if duration > max_chunk_sec
+                else []
+            )
             ranges: list[tuple[float, float]] = []
             cursor = 0.0
             while cursor < duration - 0.05:
@@ -1227,35 +1383,38 @@ def _prepare_cloud_upload(
             chunks: list[_CloudChunk] = []
             temporary: list[Path] = []
             ok = True
-            for index, (start_t, end_t) in enumerate(ranges):
-                out_mp3 = path.with_name(f"{path.stem}.cloud{index:03d}.mp3")
-                temporary.append(out_mp3)
-                if not _encode_mp3_slice(
-                    ffmpeg,
-                    path,
-                    out_mp3,
-                    start=start_t if len(ranges) > 1 or start_t > 0 else None,
-                    duration=(end_t - start_t) if len(ranges) > 1 else None,
-                    cancel_event=cancel_event,
-                ):
-                    ok = False
-                    break
-                if out_mp3.stat().st_size > budget:
-                    ok = False
-                    break
-                chunks.append(
-                    _CloudChunk(
-                        offset=start_t,
-                        duration=max(0.01, end_t - start_t),
-                        path=out_mp3,
-                        temporary=True,
+            try:
+                for index, (start_t, end_t) in enumerate(ranges):
+                    out_mp3 = path.with_name(f"{path.stem}.cloud{index:03d}.mp3")
+                    temporary.append(out_mp3)
+                    if not _encode_mp3_slice(
+                        ffmpeg,
+                        path,
+                        out_mp3,
+                        start=start_t if len(ranges) > 1 or start_t > 0 else None,
+                        duration=(end_t - start_t) if len(ranges) > 1 else None,
+                        cancel_event=cancel_event,
+                    ):
+                        ok = False
+                        break
+                    if out_mp3.stat().st_size > budget:
+                        ok = False
+                        break
+                    chunks.append(
+                        _CloudChunk(
+                            offset=start_t,
+                            duration=max(0.01, end_t - start_t),
+                            path=out_mp3,
+                            temporary=True,
+                        )
                     )
-                )
-            if ok and chunks:
-                return chunks, temporary
-            for created in temporary:
-                with contextlib.suppress(OSError):
-                    created.unlink(missing_ok=True)
+                if ok and chunks:
+                    return chunks, temporary
+            finally:
+                if not (ok and chunks):
+                    for created in temporary:
+                        with contextlib.suppress(OSError):
+                            created.unlink(missing_ok=True)
 
     return _split_wav_for_upload(path, max_bytes=max_bytes)
 
@@ -1278,7 +1437,8 @@ def _merge_overlap_segments(
         if seg.start < tail_end - 0.05:
             norm = re.sub(r"\s+", "", seg.text).strip().lower()
             if norm and any(
-                norm == prev or (len(norm) >= 4 and (norm in prev or prev in norm))
+                norm == prev
+                or (len(norm) >= 4 and len(prev) >= 4 and (norm in prev or prev in norm))
                 for prev in prev_tail_texts
             ):
                 continue
@@ -1303,13 +1463,13 @@ async def _post_audio_chunk(
     response: httpx.Response | None = None
     for attempt in range(3):
         try:
-            with chunk_path.open("rb") as handle:
-                response = await client.post(
-                    endpoint,
-                    headers=headers,
-                    data=payload,
-                    files={"file": (chunk_path.name, handle, mime)},
-                )
+            audio_bytes = await run_in_threadpool(chunk_path.read_bytes)
+            response = await client.post(
+                endpoint,
+                headers=headers,
+                data=payload,
+                files={"file": (chunk_path.name, audio_bytes, mime)},
+            )
         except OSError as exc:
             raise TranscriptionError(
                 f"Could not read the extracted audio file {chunk_path}: {exc}"
@@ -1638,14 +1798,26 @@ async def transcribe_cloud(
                     len(chunks),
                     chunk.offset,
                 )
-            if gateway:
-                response = await _post_gateway_chunk(
-                    client, endpoint, headers, model, chunk.path
-                )
-            else:
-                response = await _post_audio_chunk(
-                    client, endpoint, headers, shared_data, chunk.path
-                )
+            for retry_idx in range(3):
+                raise_if_cancelled(cancel_event)
+                try:
+                    if gateway:
+                        response = await _post_gateway_chunk(
+                            client, endpoint, headers, model, chunk.path
+                        )
+                    else:
+                        response = await _post_audio_chunk(
+                            client, endpoint, headers, shared_data, chunk.path
+                        )
+                except (httpx.ConnectError, httpx.ConnectTimeout):
+                    if retry_idx < 2:
+                        await asyncio.sleep(0.5 * (retry_idx + 1))
+                        continue
+                    raise
+                if response.status_code in {429, 502, 503, 504} and retry_idx < 2:
+                    await asyncio.sleep(0.5 * (retry_idx + 1))
+                    continue
+                break
             if response.status_code >= 400:
                 raise _cloud_status_error(
                     response, endpoint, base_url, gateway=gateway
@@ -1702,12 +1874,18 @@ async def transcribe_cloud(
                 first_res = await _upload_one(client, 0, chunks[0])
                 results = [first_res]
                 if len(chunks) > 1:
-                    rest = await asyncio.gather(
-                        *(
-                            _upload_one(client, idx, ch)
-                            for idx, ch in enumerate(chunks[1:], start=1)
-                        )
-                    )
+                    tasks = [
+                        asyncio.create_task(_upload_one(client, idx, ch))
+                        for idx, ch in enumerate(chunks[1:], start=1)
+                    ]
+                    try:
+                        rest = await asyncio.gather(*tasks)
+                    except BaseException:
+                        for task in tasks:
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        raise
                     results.extend(rest)
                 for _idx, ch, part_segments, part_duration, lang in sorted(
                     results, key=lambda r: r[0]
@@ -1717,7 +1895,7 @@ async def transcribe_cloud(
                     duration = max(duration, ch.offset + part_duration)
     except httpx.HTTPError as exc:
         raise TranscriptionError(
-            f"Could not reach the Cloud STT endpoint at {endpoint}: {exc}"
+            f"Could not reach the Cloud STT endpoint at {_sanitize_url_for_error(endpoint)}: {exc}"
         ) from exc
     finally:
         for created in temporary:
@@ -1908,6 +2086,26 @@ def _segments_from_cloud_payload(
 # --------------------------------------------------------------------------- #
 _transcriber = WhisperTranscriber()
 _transcriber_lock = threading.Lock()
+_transcriber_leases: dict[int, int] = {}
+
+
+def acquire_transcriber_lease(engine: WhisperTranscriber) -> None:
+    """Pin an engine instance so concurrent requests cannot unload/replace it."""
+    with _transcriber_lock:
+        key = id(engine)
+        _transcriber_leases[key] = _transcriber_leases.get(key, 0) + 1
+
+
+def release_transcriber_lease(engine: WhisperTranscriber, *, unload: bool = False) -> bool:
+    """Release a lease; unload only when no other request holds the engine."""
+    with _transcriber_lock:
+        key = id(engine)
+        remaining = _transcriber_leases.get(key, 0) - 1
+        if remaining > 0:
+            _transcriber_leases[key] = remaining
+            return False
+        _transcriber_leases.pop(key, None)
+        return engine.unload() if unload else False
 
 
 def get_transcriber(
@@ -1922,7 +2120,8 @@ def get_transcriber(
     every call: the warm model was never reused, ``/health.whisper.loaded``
     always said ``False`` and ``auto_unload=False`` was defeated.  Matching the
     requested config against the singleton fixes all three.  A mismatching
-    request unloads the old engine (freeing GPU memory) and installs a new singleton.
+    request unloads the old engine (freeing GPU memory) when no other request
+    holds a lease on it, and installs a new singleton.
     """
     global _transcriber
     if model is None and device is None and compute_type is None:
@@ -1930,7 +2129,8 @@ def get_transcriber(
     with _transcriber_lock:
         if not _transcriber.configured_with(model, device, compute_type):
             previous = _transcriber.requested_config()
-            _transcriber.unload()
+            if _transcriber_leases.get(id(_transcriber), 0) == 0:
+                _transcriber.unload()
             _transcriber = WhisperTranscriber(
                 model_size=model,
                 device=device,
@@ -1945,13 +2145,18 @@ def get_transcriber(
 
 
 def describe_environment() -> dict:
+    with _transcriber_lock:
+        model_size = _transcriber.model_size
+        loaded = _transcriber.loaded
+        device = _transcriber.device
+        compute_type = _transcriber.compute_type
     return {
         "cuda_available": cuda_available(),
         "cuda_device_count": cuda_device_count(),
         "nvidia_smi_available": nvidia_smi_available(),
         "vram_mb": nvidia_vram_mb(),
-        "whisper_model": _transcriber.model_size,
-        "whisper_loaded": _transcriber.loaded,
-        "whisper_device": _transcriber.device,
-        "whisper_compute_type": _transcriber.compute_type,
+        "whisper_model": model_size,
+        "whisper_loaded": loaded,
+        "whisper_device": device,
+        "whisper_compute_type": compute_type,
     }

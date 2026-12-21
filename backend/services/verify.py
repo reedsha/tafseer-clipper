@@ -88,14 +88,15 @@ def verify_line_sync(line: VerifyLine) -> tuple[VerifyOutcome, bool]:
 
     if span.tier == "auto":
         verified = recitation.replace_slice(normalized_in, span)
+        correction_applied = verified != normalized_in
         is_exact = (
             quran.normalize_arabic(span.matched_canonical.strip() or normalized_in)
             == quran.normalize_arabic(normalized_in)
         )
         return (
             VerifyOutcome(
-                verified_text=verified,
-                correction_applied=verified != normalized_in,
+                verified_text=verified if correction_applied else line.arabic_text,
+                correction_applied=correction_applied,
                 notes=f"Matches the Qur'an corpus ({span.reference}).",
                 source="quran",
                 reference=span.reference,
@@ -109,10 +110,11 @@ def verify_line_sync(line: VerifyLine) -> tuple[VerifyOutcome, bool]:
         span_len = span.end_word - span.start_word + 1
         if span_len >= 6:
             verified = recitation.replace_slice(normalized_in, span)
+            correction_applied = verified != normalized_in
             return (
                 VerifyOutcome(
-                    verified_text=verified,
-                    correction_applied=verified != normalized_in,
+                    verified_text=verified if correction_applied else line.arabic_text,
+                    correction_applied=correction_applied,
                     notes=f"Phonetic match ({span.reference}); review recommended.",
                     source="quran",
                     reference=span.reference,

@@ -8,6 +8,7 @@ done by :mod:`services.transcriber` and :mod:`services.renderer`.
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import sys
@@ -59,9 +60,12 @@ def env_int(name: str, default: int) -> int:
 
 def env_float(name: str, default: float) -> float:
     try:
-        return float(env_str(name, str(default)))
+        value = float(env_str(name, str(default)))
     except ValueError:
         return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return value
 
 
 # --------------------------------------------------------------------------- #
